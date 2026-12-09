@@ -1,6 +1,6 @@
 {
   "name": "heartbeat",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Keep an unattended agent session working for hours or days: an hourly wake-up inside the prompt cache that reads a state file, revives dead jobs, lands finished work and starts the next step.",
   "author": {
     "name": "Cole Wendrowski"
