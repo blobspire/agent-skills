@@ -1,6 +1,6 @@
 {
   "name": "fresh-eyes-review",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Adversarial review before a change ships: independent reviewers prove bugs by running the code, every finding is reproduced before it's fixed, and fixes are re-reviewed until a round finds nothing blocking.",
   "author": {
     "name": "Cole Wendrowski"

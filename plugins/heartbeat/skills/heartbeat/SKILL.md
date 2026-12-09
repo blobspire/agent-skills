@@ -26,10 +26,9 @@ that checks everything, whether or not an event arrived.
     Choose the interval for how quickly a stall has to be noticed.
 - **Keep event waiters too.** Use a background job that notifies when it exits, or a Monitor on a log. They answer in
   seconds; the heartbeat is the backstop for when they die or never fire.
-- **Prove it fires.** Schedule a one-shot two minutes out and watch it arrive before relying on the schedule. Some
-  hosts never wake an idle session: in the Claude desktop app's Code tab, CronCreate never fired and ScheduleWakeup ran
-  88 minutes late (seen 2026-09). A terminal session (`claude`, or `claude --remote-control <name>` to reach it from a
-  phone) fires on time. Keep the machine awake (`caffeinate -i` on macOS).
+- **Prove it fires.** Schedule a one-shot two minutes out and watch it arrive before relying on the schedule: not
+  every host wakes an idle session on time. A terminal session (`claude`, or `claude --remote-control <name>` to reach
+  it from a phone) does. Keep the machine awake (`caffeinate -i` on macOS).
 
 ## Write the prompt so it stands alone
 

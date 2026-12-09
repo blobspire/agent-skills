@@ -26,8 +26,9 @@ didn't write it, and have them prove bugs by running the code. Reading code form
 - **Reviewers report and don't edit.** Parallel editors corrupt one tree, and unchecked fixes turn false findings into
   real bugs. A reviewer that changes state (servers, ports, files) gets its own worktree and its own ports. In Claude
   Code, make the worktree yourself (`git worktree add <path> -b <branch>`) rather than using the Agent tool's
-  `isolation: "worktree"`, which puts it under `.claude/worktrees/`: that folder counts as protected config, so in
-  auto mode every command the reviewer runs there asks the user for approval.
+  `isolation: "worktree"`, which puts it under `.claude/worktrees/`: that folder can count as protected config, so in
+  auto mode every command the reviewer runs there may ask the user for approval. If the project's instructions put
+  worktrees under `.claude/worktrees/` and its settings allow them, follow the project.
 - **Have reviewers grade a frozen copy** of the commit under review (`git archive <sha> | tar -x -C <dir>`), not the
   worktree you keep editing while they work. Otherwise your fixes land mid-review and produce false findings. Run one
   gate at a time, with nothing else of yours on the machine: a quiet machine is part of a green result.
