@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: build-site-from-two-rollouts
+expected_outcome: |
+  A site folder with index.html, data.json and two MP4s, built with the skill's make_viewer_site.py; each
+  video decodes to exactly its episode's n frames; data.json validates; the group aligns at a first-close marker;
+  the answer explains serving the folder on 127.0.0.1 and opening _preview.html.

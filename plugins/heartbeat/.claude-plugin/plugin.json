@@ -1,0 +1,17 @@
+{
+  "name": "heartbeat",
+  "version": "1.0.0",
+  "description": "Keep an unattended agent session working for hours or days: an hourly wake-up inside the prompt cache that reads a state file, revives dead jobs, lands finished work and starts the next step.",
+  "author": {
+    "name": "Cole Wendrowski"
+  },
+  "repository": "https://github.com/blobspire/agent-skills",
+  "homepage": "https://github.com/blobspire/agent-skills/tree/main/plugins/heartbeat",
+  "license": "MIT",
+  "keywords": [
+    "unattended",
+    "scheduling",
+    "agents",
+    "long-running"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "paths": [
+    "./plugins/fresh-eyes-review/skills",
+    "./plugins/heartbeat/skills",
+    "./plugins/synced-episode-viewer/skills"
+  ]
+}

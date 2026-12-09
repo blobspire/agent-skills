@@ -1,3 +1,60 @@
 # agent-skills
 
-Agent skills for Claude Code, Codex and other agents. Work in progress.
+Skills I use every day with Claude Code and Codex, cleaned up for anyone to use. Each is a plain
+[Agent Skills](https://agentskills.io) folder (`SKILL.md` plus any scripts), so it works in Claude Code, Codex and
+the other agents that read the format.
+
+| Skill | What it does |
+|---|---|
+| [fresh-eyes-review](plugins/fresh-eyes-review/skills/fresh-eyes-review/SKILL.md) | Adversarial review before a change ships. Independent reviewers prove bugs by running the code, you reproduce every finding before fixing it, and the fixes are reviewed in turn until a round finds nothing blocking. |
+| [heartbeat](plugins/heartbeat/skills/heartbeat/SKILL.md) | Keeps an unattended session working for hours or days. An hourly wake-up, timed to land inside the one-hour prompt cache so it stays cheap, reads a state file, revives dead jobs, lands finished work and starts the next step. |
+| [synced-episode-viewer](plugins/synced-episode-viewer/skills/synced-episode-viewer/SKILL.md) | Builds a page that plays robot or agent episodes side by side on one clock, with per-step telemetry lanes, event spans and verdicts under each video. Ships a library, a self-test and a headless browser check. |
+
+## Install
+
+**Claude Code**, as plugins:
+
+```
+/plugin marketplace add blobspire/agent-skills
+/plugin install fresh-eyes-review@blobspire-skills
+/plugin install heartbeat@blobspire-skills
+/plugin install synced-episode-viewer@blobspire-skills
+```
+
+A plugin's skill is named with the plugin in front (`fresh-eyes-review:fresh-eyes-review`). Ask for it in plain words
+("give this a fresh-eyes review") or type the name.
+
+**Codex, Cursor, Gemini CLI and others**, with the [skills](https://github.com/vercel-labs/skills) installer:
+
+```
+npx skills add blobspire/agent-skills --skill fresh-eyes-review -g -a codex
+```
+
+**By hand:** copy a folder from `plugins/<name>/skills/` into your agent's skills directory (`~/.claude/skills/`,
+`~/.codex/skills/`, …).
+
+Read a skill before installing it, as you would any code you run: these tell an agent what to do on your machine.
+
+## What each one costs and needs
+
+- **fresh-eyes-review** spends tokens: one strong reviewer has used about 280k, and a long review ran 29 reviewers
+  over 11 hours. The skill tells the agent to size the review by where the next real bug most likely is.
+- **heartbeat** is written for Claude Code: it uses CronCreate or `/loop`, and needs a host that wakes an idle session
+  (a terminal session does). The skill makes the agent prove the wake-up fires before relying on it. The pattern
+  carries over to any agent with a scheduler.
+- **synced-episode-viewer** needs Python with `numpy`, `Pillow` and `av` (PyAV). The browser check needs Firefox. The
+  page publishes as a claude.ai Artifact or as a standalone folder for any static host.
+
+## Related
+
+- [agent-sync](https://github.com/blobspire/agent-sync) keeps a Claude Code setup (skills, settings, notes) in sync
+  across computers.
+- [docket](https://github.com/blobspire/docket) gives you one queue for everything your agents need from you.
+
+## Contributing
+
+Issues and pull requests are welcome. `python scripts/check_repo.py` checks that the manifests agree, and
+`python -m unittest discover tests` tests that checker. A change to a plugin's files needs a version bump in its
+`plugin.json`, since installed copies update by version (CI checks this).
+
+MIT licensed.
