@@ -7,9 +7,11 @@
 Rules, so every installer finds the same skills:
 - each plugins/<name>/ holds .claude-plugin/plugin.json (name == <name>, semver version, description) and
   skills/<name>/SKILL.md, whose frontmatter has name == <name> and a description (Agent Skills spec limits);
+- except plugins/all/, the bundle: no skills of its own, and `dependencies` naming exactly every other plugin, so
+  installing it installs everything and a new skill can't be left out of it;
 - .claude-plugin/marketplace.json lists every plugin once, with source ./plugins/<name> and plugin.json's description;
-- skills.sh.json lists ./plugins/<name>/skills for every plugin, and nothing else;
-- the README names every plugin;
+- skills.sh.json lists ./plugins/<name>/skills for every skill plugin, and nothing else;
+- the README gives every plugin's install id (<name>@<marketplace>);
 - no caches or oversized files are tracked under plugins/.
 Standard library only.
 """
@@ -27,6 +29,7 @@ SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 MAX_NAME, MAX_DESC = 64, 1024
 MAX_FILE_BYTES = 1_000_000
 JUNK = ("__pycache__", ".pyc", ".DS_Store", ".part.")
+BUNDLE = "all"
 
 
 def frontmatter(text: str) -> dict[str, str] | None:
@@ -100,6 +103,7 @@ def check(repo: Path) -> list[str]:
     if not names:
         P.append("plugins/: no plugins")
     manifests: dict[str, dict] = {}
+    skill_plugins = [n for n in names if n != BUNDLE]
     for n in names:
         if not NAME_RE.match(n) or len(n) > MAX_NAME:
             P.append(f"plugins/{n}: name must be lowercase words joined by single hyphens, at most {MAX_NAME} chars")
@@ -113,7 +117,20 @@ def check(repo: Path) -> list[str]:
             if not pj.get("description"):
                 P.append(f"plugins/{n}: plugin.json has no description")
         skill = plugins_dir / n / "skills" / n / "SKILL.md"
-        if not skill.is_file():
+        if n == BUNDLE:
+            if (plugins_dir / n / "skills").exists():
+                P.append(f"plugins/{n}: the bundle ships no skills of its own (it depends on the skill plugins)")
+            deps = (pj or {}).get("dependencies")
+            if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+                P.append(f"plugins/{n}: plugin.json needs \"dependencies\": a list of plugin names")
+            else:
+                for d in sorted(set(skill_plugins) - set(deps)):
+                    P.append(f"plugins/{n}: dependencies leave out {d!r}")
+                for d in sorted(set(deps) - set(skill_plugins)):
+                    P.append(f"plugins/{n}: dependencies name {d!r}, which isn't a skill plugin here")
+                if len(deps) != len(set(deps)):
+                    P.append(f"plugins/{n}: dependencies list a plugin twice")
+        elif not skill.is_file():
             P.append(f"plugins/{n}: missing skills/{n}/SKILL.md")
         else:
             fm = frontmatter(skill.read_text())
@@ -154,7 +171,7 @@ def check(repo: Path) -> list[str]:
     sj = load_json(repo / "skills.sh.json", P)
     if sj is not None:
         paths = sj.get("paths", [])
-        want = [f"./plugins/{n}/skills" for n in names]
+        want = [f"./plugins/{n}/skills" for n in skill_plugins]
         for w in want:
             if w not in paths:
                 P.append(f"skills.sh.json: missing {w!r}")
@@ -164,9 +181,10 @@ def check(repo: Path) -> list[str]:
 
     readme = repo / "README.md"
     text = readme.read_text() if readme.is_file() else ""
+    market = (mk or {}).get("name", "")
     for n in names:
-        if n not in text:
-            P.append(f"README.md: doesn't mention {n}")
+        if f"{n}@{market}" not in text:
+            P.append(f"README.md: doesn't give the install id {n}@{market}")
     return P
 
 

@@ -1,0 +1,20 @@
+{
+  "name": "all",
+  "version": "1.0.0",
+  "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat and synced-episode-viewer. Each one stays its own plugin.",
+  "author": {
+    "name": "Cole Wendrowski"
+  },
+  "repository": "https://github.com/blobspire/agent-skills",
+  "homepage": "https://github.com/blobspire/agent-skills",
+  "license": "MIT",
+  "keywords": [
+    "bundle",
+    "agents"
+  ],
+  "dependencies": [
+    "fresh-eyes-review",
+    "heartbeat",
+    "synced-episode-viewer"
+  ]
+}

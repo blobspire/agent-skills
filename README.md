@@ -12,21 +12,33 @@ the other agents that read the format.
 
 ## Install
 
-**Claude Code**, as plugins:
+**Claude Code.** Each skill is its own plugin. `all` installs every one of them:
 
 ```
 /plugin marketplace add blobspire/agent-skills
+/plugin install all@blobspire-skills
+```
+
+Or pick only the ones you want:
+
+```
 /plugin install fresh-eyes-review@blobspire-skills
 /plugin install heartbeat@blobspire-skills
 /plugin install synced-episode-viewer@blobspire-skills
 ```
 
+`all` holds no skills itself; it depends on the others, so each skill keeps its own version and updates. To drop one
+skill after installing `all`, uninstall `all` first (the skills stay installed), then uninstall the skill you don't
+want.
+
 A plugin's skill is named with the plugin in front (`fresh-eyes-review:fresh-eyes-review`). Ask for it in plain words
 ("give this a fresh-eyes review") or type the name.
 
-**Codex, Cursor, Gemini CLI and others**, with the [skills](https://github.com/vercel-labs/skills) installer:
+**Codex, Cursor, Gemini CLI and others**, with the [skills](https://github.com/vercel-labs/skills) installer. It
+offers every skill; `--skill` picks one:
 
 ```
+npx skills add blobspire/agent-skills -g -a codex
 npx skills add blobspire/agent-skills --skill fresh-eyes-review -g -a codex
 ```
 

@@ -91,7 +91,45 @@ class TestCheck(RepoCopy):
     def test_readme_missing_plugin(self):
         p = self.repo / "README.md"
         p.write_text(p.read_text().replace("heartbeat", "hb"))
-        self.assertCaught("README.md: doesn't mention heartbeat")
+        self.assertCaught("README.md: doesn't give the install id heartbeat@blobspire-skills")
+
+    def test_readme_missing_bundle(self):
+        p = self.repo / "README.md"
+        p.write_text(p.read_text().replace("all@blobspire-skills", "everything"))
+        self.assertCaught("install id all@blobspire-skills")
+
+    def test_bundle_leaves_out_a_skill(self):
+        self.edit_json("plugins/all/.claude-plugin/plugin.json",
+                       lambda d: d.update(dependencies=[x for x in d["dependencies"] if x != "heartbeat"]))
+        self.assertCaught("dependencies leave out 'heartbeat'")
+
+    def test_new_skill_plugin_must_join_the_bundle(self):
+        src = self.repo / "plugins/heartbeat"
+        dst = self.repo / "plugins/heartbeat-two"
+        shutil.copytree(src, dst)
+        (dst / "skills/heartbeat").rename(dst / "skills/heartbeat-two")
+        self.assertCaught("dependencies leave out 'heartbeat-two'")
+
+    def test_bundle_names_unknown_plugin(self):
+        self.edit_json("plugins/all/.claude-plugin/plugin.json", lambda d: d["dependencies"].append("ghost"))
+        self.assertCaught("dependencies name 'ghost'")
+
+    def test_bundle_duplicate_dependency(self):
+        self.edit_json("plugins/all/.claude-plugin/plugin.json", lambda d: d["dependencies"].append("heartbeat"))
+        self.assertCaught("dependencies list a plugin twice")
+
+    def test_bundle_without_dependencies(self):
+        self.edit_json("plugins/all/.claude-plugin/plugin.json", lambda d: d.pop("dependencies"))
+        self.assertCaught('needs "dependencies"')
+
+    def test_bundle_with_own_skills(self):
+        (self.repo / "plugins/all/skills/all").mkdir(parents=True)
+        (self.repo / "plugins/all/skills/all/SKILL.md").write_text("---\nname: all\ndescription: x\n---\n")
+        self.assertCaught("the bundle ships no skills of its own")
+
+    def test_skills_sh_must_not_list_bundle(self):
+        self.edit_json("skills.sh.json", lambda d: d["paths"].append("./plugins/all/skills"))
+        self.assertCaught("is not a plugin's skills folder")
 
     def test_pycache_in_exported_copy_is_ignored(self):
         # an exported copy (git archive) has no .git; caches the .gitignore names are not "published"
