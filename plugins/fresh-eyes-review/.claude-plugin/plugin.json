@@ -1,0 +1,17 @@
+{
+  "name": "fresh-eyes-review",
+  "version": "1.0.0",
+  "description": "Adversarial review before a change ships: independent reviewers prove bugs by running the code, every finding is reproduced before it's fixed, and fixes are re-reviewed until a round finds nothing blocking.",
+  "author": {
+    "name": "Cole Wendrowski"
+  },
+  "repository": "https://github.com/blobspire/agent-skills",
+  "homepage": "https://github.com/blobspire/agent-skills/tree/main/plugins/fresh-eyes-review",
+  "license": "MIT",
+  "keywords": [
+    "code-review",
+    "testing",
+    "agents",
+    "quality"
+  ]
+}

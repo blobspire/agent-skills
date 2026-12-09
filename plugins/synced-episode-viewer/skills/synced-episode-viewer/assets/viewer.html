@@ -1,0 +1,978 @@
+<title>__TITLE__</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@600;700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: an inspection bench. A brief, a table of comparison groups, then one bench of synced players on a shared
+   clock, each with its own per-step lanes (data-defined) and event tracks. Everything specific to a page comes from
+   data.json; this file is the generic synced-episode-viewer. */
+:root {
+  --bg: #eef1f5; --panel: #ffffff; --ink: #151a23; --muted: #5a6476; --line: #d6dce6; --soft: #e6eaf1;
+  --ok: #23854f; --bad: #c8412f; --warn: #b7791f; --focus: #2f6fdb;
+  --s1: #64748b; --s2: #138f8b; --s3: #c47f0e; --s4: #8547d6; --s5: #2f6fdb; --s6: #d1453b; --s7: #2c9157; --s8: #b0418f;
+  --e1: #d99a00; --e2: #c8412f; --e3: #2f6fdb; --e4: #138f8b; --e5: #8547d6; --e6: #b0418f; --e7: #5a6476; --e8: #2c9157;
+  --shade: rgba(232, 168, 20, .30); --loop: rgba(47, 111, 219, .14);
+  --f-display: "Barlow Semi Condensed", "Arial Narrow", "Helvetica Neue", sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", Helvetica, Arial, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0e1117; --panel: #161a22; --ink: #e6e9ef; --muted: #98a1b1; --line: #2a303c; --soft: #1d222b;
+  --ok: #43b874; --bad: #ec6a57; --warn: #e3a23a; --focus: #5e93f0;
+  --s1: #94a3b8; --s2: #2fb8b3; --s3: #e3a23a; --s4: #a77ff0; --s5: #5e93f0; --s6: #ef6f63; --s7: #4cbf7c; --s8: #d470b5;
+  --e1: #f2b632; --e2: #ec6a57; --e3: #5e93f0; --e4: #2fb8b3; --e5: #a77ff0; --e6: #d470b5; --e7: #98a1b1; --e8: #4cbf7c;
+  --shade: rgba(242, 182, 50, .26); --loop: rgba(94, 147, 240, .18);
+  color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0e1117; --panel: #161a22; --ink: #e6e9ef; --muted: #98a1b1; --line: #2a303c; --soft: #1d222b;
+  --ok: #43b874; --bad: #ec6a57; --warn: #e3a23a; --focus: #5e93f0;
+  --s1: #94a3b8; --s2: #2fb8b3; --s3: #e3a23a; --s4: #a77ff0; --s5: #5e93f0; --s6: #ef6f63; --s7: #4cbf7c; --s8: #d470b5;
+  --e1: #f2b632; --e2: #ec6a57; --e3: #5e93f0; --e4: #2fb8b3; --e5: #a77ff0; --e6: #d470b5; --e7: #98a1b1; --e8: #4cbf7c;
+  --shade: rgba(242, 182, 50, .26); --loop: rgba(94, 147, 240, .18);
+  color-scheme: dark }
+
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--f-body); }
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--bg) }
+.wrap { max-width: 1440px; margin: 0 auto; padding-block: 24px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 22px; }
+.wrap > * { min-width: 0 }
+h1, h2, h3 { font-family: var(--f-display); font-weight: 700; letter-spacing: .01em; margin: 0; text-wrap: balance; line-height: 1.15 }
+h1 { font-size: clamp(28px, 4vw, 42px) }
+h2 { font-size: 24px }
+h3 { font-size: 18px }
+p { margin: 0; max-width: 80ch }
+.eyebrow { font: 500 12px/1.3 var(--f-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted) }
+.mono { font-family: var(--f-mono) }
+code, kbd { font: 13px var(--f-mono); background: var(--soft); padding: 1px 5px; border-radius: 4px }
+.note { font-size: 12.5px; color: var(--muted) }
+header { display: grid; gap: 12px }
+.lede { display: grid; gap: 8px; color: var(--ink) }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted) }
+.legend span { display: inline-flex; gap: 6px; align-items: center }
+.sw { width: 11px; height: 11px; border-radius: 3px; background: var(--c); flex: none }
+
+nav.tabs { display: flex; flex-wrap: wrap; gap: 6px; position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5;
+  background: var(--bg); padding-block: 8px; border-bottom: 1px solid var(--line) }
+nav.tabs button { font: 600 14px var(--f-body); border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  border-radius: 999px; padding: 6px 14px; cursor: pointer }
+nav.tabs button[aria-selected="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink) }
+button:focus-visible, select:focus-visible, input:focus-visible, tr:focus-visible, canvas:focus-visible, li:focus-visible,
+.dot:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+
+section.view { display: grid; gap: 12px }
+section.view > *, .groupbar > *, .controls > *, .transport > * { min-width: 0 }
+.controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center }
+label.inl { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; font-size: 13px; color: var(--muted); max-width: 100% }
+label.chk { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; cursor: pointer; white-space: nowrap }
+select, input[type=text] { font: 13px var(--f-body); color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 8px; max-width: 100%; min-width: 0 }
+button.btn { font: 600 13px var(--f-body); background: var(--soft); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 10px; cursor: pointer }
+button.btn[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink) }
+
+.tablebox { max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel) }
+table { border-collapse: collapse; width: 100%; font-size: 13px }
+th, td { padding: 6px 10px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--soft); vertical-align: top }
+th { position: sticky; top: 0; background: var(--panel); font: 600 11px var(--f-mono); text-transform: uppercase;
+  letter-spacing: .06em; color: var(--muted); z-index: 1 }
+th.sortable { cursor: pointer }
+th.sortable[aria-sort="ascending"]::after { content: " ▲" } th.sortable[aria-sort="descending"]::after { content: " ▼" }
+#gtable tbody tr { cursor: pointer }
+#gtable tbody tr:hover { background: var(--soft) }
+#gtable tbody tr[aria-selected="true"] { background: var(--soft); box-shadow: inset 3px 0 0 var(--ink) }
+td.o { font-family: var(--f-mono); font-variant-numeric: tabular-nums }
+td .cl { display: block }
+.mk { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; background: var(--line) }
+.mk.ok { background: var(--ok) } .mk.bad { background: var(--bad) } .mk.warn { background: var(--warn) }
+.vd { font: 600 11px var(--f-mono); padding: 0 4px; border-radius: 3px; margin-left: 4px; color: var(--bg) }
+.vd.good { background: var(--ok) } .vd.micro { background: var(--warn) } .vd.bad { background: var(--bad) }
+
+.groupbar { display: grid; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px }
+.groupbar h2 { font-size: 21px }
+.chips { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center }
+.chips .chk { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px 2px 6px; background: var(--bg) }
+.chips .chk .sw { width: 9px; height: 9px }
+
+.transport { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; position: sticky; top: calc(env(safe-area-inset-top, 0px) + 52px); z-index: 4 }
+.transport button { font: 600 13px var(--f-body); background: var(--ink); color: var(--bg); border: 0; border-radius: 6px;
+  padding: 6px 11px; cursor: pointer; min-width: 36px }
+.transport button.sec { background: var(--soft); color: var(--ink) }
+.transport button[aria-pressed="true"].sec { background: var(--focus); color: #fff }
+.transport input[type=range] { flex: 1 1 240px; min-width: 0; accent-color: var(--ink) }
+.readout { font: 13px var(--f-mono); font-variant-numeric: tabular-nums; color: var(--muted); min-width: 11ch }
+.tgroup { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap }
+
+.slots { display: grid; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); gap: 12px }
+.slot { display: grid; gap: 7px; align-content: start; min-width: 0; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 12px; padding: 9px; border-top: 4px solid var(--c); cursor: default;
+  grid-row: span 7; grid-template-rows: subgrid; row-gap: 7px }   /* subgrid: videos and lanes line up across columns */
+.slot.ref { border-style: dashed; border-top-style: solid }
+.slot.focused { box-shadow: 0 0 0 2px var(--c) }
+.slot-head { display: grid; gap: 2px }
+.slot-head b { font: 700 16px var(--f-display); letter-spacing: .03em; text-transform: uppercase; color: var(--c) }
+.slot-head span { font-size: 12px; color: var(--muted); overflow-wrap: anywhere }
+.slot > * { align-self: start }
+.status { font: 500 12px var(--f-mono); padding: 4px 8px; border-radius: 6px; background: var(--soft); overflow-wrap: anywhere }
+.status.ok { color: var(--ok) } .status.bad { color: var(--bad) } .status.warn { color: var(--warn) }
+.flag { display: inline-block; font: 700 11px var(--f-mono); letter-spacing: .05em; padding: 1px 6px; border-radius: 4px;
+  background: var(--bad); color: var(--bg); margin-right: 6px }
+.vid { position: relative; aspect-ratio: var(--ar, 16 / 9); max-width: 100%; background: #000; border-radius: 6px; overflow: hidden }
+.vid video { width: 100%; height: 100%; display: block }
+.vid .ph { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; text-align: center; color: #c9cfd9; font-size: 13px }
+.caption { font: 12px/1.4 var(--f-mono); color: var(--muted); min-height: 2.8em; overflow-wrap: anywhere }
+.caption b { color: var(--ink); font-weight: 600 }
+canvas.tele { width: 100%; display: block; cursor: crosshair; touch-action: none }
+dl.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 5px; margin: 0 }
+dl.stats div { background: var(--soft); border-radius: 6px; padding: 4px 7px; min-width: 0 }
+dt { font: 500 10px var(--f-mono); text-transform: uppercase; letter-spacing: .04em; color: var(--muted); overflow-wrap: anywhere }
+dd { margin: 0; font: 600 14px var(--f-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere }
+dd.hi { color: var(--bad) }
+.verdict { display: flex; flex-wrap: wrap; gap: 6px; align-items: center }
+.verdict .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden }
+.verdict .seg button { font: 500 12px var(--f-body); border: 0; background: transparent; color: var(--ink); padding: 4px 9px; cursor: pointer }
+.verdict .seg button + button { border-left: 1px solid var(--line) }
+.verdict .seg button[aria-pressed="true"][data-v="good"] { background: var(--ok); color: var(--bg) }
+.verdict .seg button[aria-pressed="true"][data-v="micro"] { background: var(--warn); color: var(--bg) }
+.verdict .seg button[aria-pressed="true"][data-v="bad"] { background: var(--bad); color: var(--bg) }
+.verdict input { flex: 1 1 140px; min-width: 0 }
+.saved { font-size: 11.5px; color: var(--muted) }
+details.more summary { font-size: 12px; color: var(--muted); cursor: pointer }
+
+.jump { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: grid; gap: 8px }
+.jump ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; max-height: 320px; overflow: auto }
+.jump li { display: grid; grid-template-columns: 74px 12px minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 4px 6px;
+  border-radius: 6px; cursor: pointer; font-size: 13px }
+.jump li:hover, .jump li.cur { background: var(--soft) }
+.jump li .k { font: 12px var(--f-mono); color: var(--muted); font-variant-numeric: tabular-nums }
+.jump li .d { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap }
+
+.chartbox { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; overflow-x: auto }
+.chartbox svg { display: block; min-width: 640px; width: 100% }
+.chartbox svg text { font-family: var(--f-mono); font-size: 11px; fill: var(--muted) }
+.chartbox svg text.lab { font-family: var(--f-body); font-size: 12.5px; fill: var(--ink) }
+.dot { cursor: pointer }
+#tip { position: fixed; z-index: 20; pointer-events: none; background: var(--ink); color: var(--bg); font: 12px/1.4 var(--f-mono);
+  padding: 6px 8px; border-radius: 6px; max-width: 360px; white-space: pre-wrap }
+.defs { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px }
+.defs > div { display: grid; gap: 8px; align-content: start; min-width: 0 }
+.defs ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 14px }
+.defs li { overflow-wrap: anywhere }
+.pending { border: 1px dashed var(--warn); border-radius: 10px; padding: 10px 12px; font-size: 13.5px; background: var(--panel) }
+textarea#vexport { width: 100%; min-height: 120px; font: 12px var(--f-mono); background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px }
+
+@media (max-width: 1100px) { .slots { --cols: 2 !important } }
+@media (max-width: 720px) { .slots { --cols: 1 !important } .transport { position: static } }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important } }
+</style>
+
+<div class="wrap">
+<header id="head">
+  <div class="eyebrow" id="eyebrow"></div>
+  <h1 id="h1">Loading episodes</h1>
+  <div class="lede" id="lede"></div>
+  <div class="legend" id="legend"></div>
+</header>
+
+<nav class="tabs" role="tablist" aria-label="Views">
+  <button role="tab" id="tab-compare" aria-controls="view-compare" aria-selected="true">Compare</button>
+  <button role="tab" id="tab-dist" aria-controls="view-dist" aria-selected="false">Distribution</button>
+  <button role="tab" id="tab-defs" aria-controls="view-defs" aria-selected="false">Definitions</button>
+</nav>
+
+<section class="view" id="view-compare" role="tabpanel" aria-labelledby="tab-compare">
+  <div class="controls" id="filters"></div>
+  <div class="tablebox"><table id="gtable"><thead></thead><tbody></tbody></table></div>
+  <div class="groupbar" id="groupbar"></div>
+  <div class="transport" id="tr"></div>
+  <div class="controls">
+    <span class="note">Lanes</span><span class="chips" id="lanechips"></span>
+  </div>
+  <div class="slots" id="slots"></div>
+  <div class="jump" id="jump"></div>
+</section>
+
+<section class="view" id="view-dist" role="tabpanel" aria-labelledby="tab-dist" hidden>
+  <div style="display:grid; gap:6px">
+    <h2>By source</h2>
+    <p class="note">One dot per episode; the tick is the median. Click a dot to open that episode in the comparison.</p>
+  </div>
+  <div class="controls"><label class="inl" for="dmetric">Metric <select id="dmetric"></select></label></div>
+  <div class="chartbox" id="dist"></div>
+  <div class="tablebox" style="max-height:none"><table id="dtable"><thead></thead><tbody></tbody></table></div>
+</section>
+
+<section class="view" id="view-defs" role="tabpanel" aria-labelledby="tab-defs" hidden>
+  <div class="defs" id="defs"></div>
+</section>
+</div>
+<div id="tip" hidden></div>
+
+<script>
+/* The verdict store. A publisher may replace window.VERDICTS before this script runs (for example with one backed by the
+   artifact's shared database); the default keeps verdicts in this browser only. load() -> {id: verdict} (or a Promise),
+   save(id, verdict | null) -> truthy when kept (or a Promise). */
+window.VERDICTS = window.VERDICTS || (function () {
+  let key = "sev-verdicts";
+  return {
+    scope(k) { key = "sev-verdicts:" + k; },
+    where: "this browser only",
+    load() { try { return JSON.parse(localStorage.getItem(key) || "{}") || {}; } catch (e) { return {}; } },
+    save(id, v) {
+      try {
+        const all = JSON.parse(localStorage.getItem(key) || "{}") || {};
+        if (v) all[id] = v; else delete all[id];
+        localStorage.setItem(key, JSON.stringify(all));
+        return true;
+      } catch (e) { return false; }
+    }
+  };
+})();
+</script>
+<script>
+"use strict";
+let D = null, EP = {}, GROUPS = [], GBY = {}, VER = {};
+const $ = s => document.querySelector(s);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const tok = c => !c ? css("--ink") : (c.charAt(0) === "#" || c.indexOf("(") >= 0) ? c : css(c.indexOf("--") === 0 ? c : "--" + c);
+const el = (tag, attrs, ...kids) => {
+  const e = document.createElement(tag);
+  for (const k of Object.keys(attrs || {})) {
+    const v = attrs[k];
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v; else if (k === "style") e.style.cssText = v; else if (k === "text") e.textContent = v;
+    else if (k.indexOf("on") === 0) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids) if (c != null && c !== false) e.append(c);
+  return e;
+};
+const median = a => { if (!a.length) return null; const s = a.slice().sort((x, y) => x - y), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const fmt = (v, f) => {
+  if (v == null || (typeof v === "number" && !isFinite(v))) return "–";
+  if (typeof v !== "number") return String(v);
+  if (f === "int") return String(Math.round(v));
+  if (f === "pct") return (100 * v).toFixed(0) + "%";
+  if (f && f.indexOf("f") === 0) return v.toFixed(+f.slice(1));
+  return Math.abs(v) >= 100 || Number.isInteger(v) ? String(Math.round(v)) : v.toFixed(2);
+};
+const fpsOf = ep => ep.fps || D.fps || 20;
+const srcOf = ep => D.sources[ep.src] || { label: ep.src, color: "s1" };
+const chan = (ep, ch) => (ep.channels || {})[ch];
+const valAt = (ep, ch, k) => { const c = chan(ep, ch); if (c == null) return null;
+  if (typeof c === "string") return c.charAt(k) === "1" ? 1 : 0; const v = c[k]; return v == null ? null : v; };
+const markersOf = (ep, kind) => (ep.markers || []).filter(m => m.kind === kind);
+const anchorOf = (ep, kind) => { if (!kind || kind === "start") return null;
+  if (kind === "end") return ep.n - 1; const m = markersOf(ep, kind); return m.length ? m[0].k : null; };
+
+/* ------------------------------------------------------------------------------------------- the shared clock.
+   A slot plays frames [start, n) of its video; its local time 0 (frame `start`) sits at master time `shift`.
+   frame k is shown at currentTime (k + 0.5) / fps, mid-frame, so a seek never rounds onto a neighbour. */
+class Bench {
+  constructor(trEl, slotsEl) {
+    this.slotsEl = slotsEl; this.slots = []; this.t = 0; this.D = 1; this.playing = false; this.rate = 1; this.last = 0;
+    this.align = "start"; this.trim = false; this.A = null; this.B = null; this.loop = false; this.focus = 0;
+    this.play = el("button", { onclick: () => this.toggle(), "aria-label": "Play", id: "play" }, "Play");
+    const b10 = el("button", { class: "sec", onclick: () => this.step(-10), "aria-label": "Back ten frames", title: "Shift+←" }, "«");
+    const b1 = el("button", { class: "sec", onclick: () => this.step(-1), "aria-label": "Back one frame", title: "←" }, "‹");
+    const f1 = el("button", { class: "sec", onclick: () => this.step(1), "aria-label": "Forward one frame", title: "→" }, "›");
+    const f10 = el("button", { class: "sec", onclick: () => this.step(10), "aria-label": "Forward ten frames", title: "Shift+→" }, "»");
+    this.scrub = el("input", { type: "range", min: "0", max: "1000", value: "0", "aria-label": "Scrub", id: "scrub",
+      oninput: e => { this.pause(); this.seek(e.target.value / 1000 * this.D); } });
+    this.read = el("span", { class: "readout", id: "readout" }, "0.00 s");
+    const sp = el("select", { id: "speed", "aria-label": "Speed", onchange: e => { this.rate = +e.target.value;
+      if (this.playing) { this.pause(); this.toggle(); } } });
+    for (const r of [0.1, 0.25, 0.5, 1, 2, 4, 8]) sp.append(el("option", { value: r, selected: r === 1 }, r + "×"));
+    this.alignSel = el("select", { id: "align", "aria-label": "Align", onchange: e => { this.align = e.target.value; this.relayout(true); } });
+    const trim = el("label", { class: "chk", for: "trim" }, el("input", { type: "checkbox", id: "trim",
+      onchange: e => { this.trim = e.target.checked; this.relayout(true); } }), "Start at the anchor");
+    this.bA = el("button", { class: "sec", onclick: () => { this.A = this.t; this.fixLoop(); }, title: "Set loop start (a)" }, "A");
+    this.bB = el("button", { class: "sec", onclick: () => { this.B = this.t; this.fixLoop(); }, title: "Set loop end (b)" }, "B");
+    this.bL = el("button", { class: "sec", "aria-pressed": "false", onclick: () => { this.loop = !this.loop; this.fixLoop(); },
+      title: "Loop between A and B (l)" }, "Loop");
+    const bX = el("button", { class: "sec", onclick: () => { this.A = this.B = null; this.loop = false; this.fixLoop(); }, title: "Clear the loop" }, "✕");
+    this.evSel = el("select", { id: "evkind", "aria-label": "Event filter for next/previous" });
+    const pe = el("button", { class: "sec", onclick: () => this.jumpEvent(-1), title: "Previous event (N)" }, "◂ event");
+    const ne = el("button", { class: "sec", onclick: () => this.jumpEvent(1), title: "Next event (n)" }, "event ▸");
+    const cp = el("button", { class: "sec", id: "copylink", onclick: () => copyLink(), title: "Copy a link to this moment" }, "Copy link");
+    trEl.append(el("span", { class: "tgroup" }, this.play, b10, b1, f1, f10), this.scrub, this.read,
+      el("span", { class: "tgroup" }, el("label", { class: "inl", for: "speed" }, "Speed", sp),
+        el("label", { class: "inl", for: "align" }, "Align", this.alignSel), trim),
+      el("span", { class: "tgroup" }, this.bA, this.bB, this.bL, bX),
+      el("span", { class: "tgroup" }, pe, ne, this.evSel), cp);
+    this.tick = this.tick.bind(this);
+  }
+  fpsM() { return D.fps || 20; }
+  fixLoop() {
+    if (this.A != null && this.B != null && this.B < this.A) { const x = this.A; this.A = this.B; this.B = x; }
+    this.bL.setAttribute("aria-pressed", String(this.loop));
+    this.bA.textContent = this.A == null ? "A" : "A " + this.A.toFixed(2);
+    this.bB.textContent = this.B == null ? "B" : "B " + this.B.toFixed(2);
+    this.draw();
+  }
+  setSlots(specs, keepT) {
+    const keep = keepT == null ? null : keepT;
+    this.pause();
+    this.slotsEl.replaceChildren();
+    this.slotsEl.style.setProperty("--cols", String(Math.max(1, Math.min(specs.length, 4))));
+    this.slots = specs.map((s, i) => this.makeSlot(s, i));
+    if (this.focus >= this.slots.length) this.focus = 0;
+    this.markFocus();
+    this.relayout(keep == null);
+    if (keep != null) this.seek(keep);
+  }
+  makeSlot(s, i) {
+    const ep = s.ep, meta = srcOf(ep);
+    const head = el("div", { class: "slot-head" }, el("b", {}, meta.label), el("span", {}, ep.label || meta.sub || ""));
+    const box = el("div", { class: "slot" + (s.ref ? " ref" : ""), style: "--c: " + tok(meta.color) + "; --ar: " + aspect(ep),
+      "data-ep": ep.id, onpointerdown: () => { this.focus = i; this.markFocus(); renderJump(); } }, head);
+    const st = ep.status || {};
+    box.append(el("div", { class: "status " + (st.tone || "") }, ...(ep.flags || []).map(f => el("span", { class: "flag" }, f)), st.text || ""));
+    const v = el("video", { muted: true, playsinline: true, preload: "auto", src: ep.video, "aria-label": meta.label + " video " + ep.id });
+    v.muted = true;
+    const vid = el("div", { class: "vid" }, v);
+    v.addEventListener("error", () => vid.append(el("div", { class: "ph" }, "Could not load " + ep.video + ". Check that the file was published next to the page.")));
+    const cap = el("div", { class: "caption", "aria-live": "off" });
+    const cv = el("canvas", { class: "tele", tabindex: "0", "aria-label": "Per-step lanes of " + ep.id + "; click or drag to seek" });
+    box.append(vid, cap, cv, statsList(ep));
+    box.append(verdictWidget(ep) || el("div"));               // always 7 children: the subgrid rows
+    const seekAt = e => { const r = cv.getBoundingClientRect(); this.pause();
+      this.seek(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * this.D); };
+    let drag = false;
+    cv.addEventListener("pointerdown", e => { drag = true; try { cv.setPointerCapture(e.pointerId); } catch (x) { } seekAt(e); });
+    cv.addEventListener("pointermove", e => { if (drag) seekAt(e); else hoverTrace(slot, e); });
+    cv.addEventListener("pointerup", () => { drag = false; });
+    cv.addEventListener("pointerleave", hideTip);
+    const slot = { ep, box, v, cv, cap, ref: !!s.ref, n: ep.n, fps: fpsOf(ep), start: 0, shift: 0, len: 0 };
+    this.slotsEl.append(box);
+    return slot;
+  }
+  markFocus() { this.slots.forEach((s, i) => s.box.classList.toggle("focused", i === this.focus)); }
+  relayout(resetT) {
+    let A = 0;
+    for (const s of this.slots) {
+      const a = anchorOf(s.ep, this.align);
+      s.anchor = a;
+      s.start = (this.trim && a != null) ? a : 0;
+      s.len = (s.n - 1 - s.start) / s.fps;
+      s.aT = a == null ? 0 : (a - s.start) / s.fps;
+      if (s.aT > A) A = s.aT;
+    }
+    for (const s of this.slots) s.shift = A - s.aT;
+    this.anchorT = A;
+    this.D = Math.max(1 / this.fpsM(), ...this.slots.map(s => s.shift + s.len));
+    if (resetT) this.seek(this.align === "start" ? 0 : A); else this.draw();
+  }
+  frameOf(s, t) {
+    if (t == null) t = this.t;
+    return Math.max(s.start, Math.min(s.n - 1, s.start + Math.floor((t - s.shift) * s.fps + 1e-6)));
+  }
+  timeOf(s, k) { return s.shift + (k - s.start) / s.fps; }
+  seek(t) {
+    this.t = Math.max(0, Math.min(this.D, t));
+    for (const s of this.slots) {
+      const want = (this.frameOf(s) + 0.5) / s.fps;
+      if (Math.abs(s.v.currentTime - want) > 1e-3) s.v.currentTime = want;
+    }
+    this.draw();
+  }
+  step(d) {
+    this.pause();
+    const f = this.slots[this.focus];
+    if (f) { const k = this.frameOf(f) + d; this.seek(this.timeOf(f, Math.max(f.start, Math.min(f.n - 1, k))) + 1e-4); }
+    else this.seek(this.t + d / this.fpsM());
+  }
+  toggle() {
+    if (this.playing) return this.pause();
+    if (this.t >= this.D - 1e-3) this.seek(this.loop && this.A != null ? this.A : 0);
+    this.playing = true; this.play.textContent = "Pause"; this.last = performance.now(); requestAnimationFrame(this.tick);
+  }
+  pause() {
+    if (!this.playing) return; this.playing = false; this.play.textContent = "Play";
+    for (const s of this.slots) if (!s.v.paused) s.v.pause();
+    this.seek(this.t);
+  }
+  tick(now) {
+    if (!this.playing) return;
+    this.t += (now - this.last) / 1000 * this.rate; this.last = now;
+    if (this.loop && this.A != null && this.B != null && this.B > this.A && this.t >= this.B) { this.seek(this.A); this.last = performance.now(); }
+    if (this.t >= this.D) { this.t = this.D; this.pause(); return; }
+    const tol = Math.max(0.12, 0.06 * this.rate);
+    for (const s of this.slots) {
+      const L = this.t - s.shift;
+      if (L < 0 || L >= s.len) {                         // before its start or after its end: hold the edge frame
+        if (!s.v.paused) s.v.pause();
+        const want = ((L < 0 ? s.start : s.n - 1) + 0.5) / s.fps;
+        if (Math.abs(s.v.currentTime - want) > 0.5 / s.fps) s.v.currentTime = want;
+        continue;
+      }
+      const want = s.start / s.fps + L, r = this.rate;
+      if (s.v.paused) { s.v.currentTime = want; s.v.playbackRate = r; const p = s.v.play(); if (p && p.catch) p.catch(() => {}); }
+      else { if (s.v.playbackRate !== r) s.v.playbackRate = r; if (Math.abs(s.v.currentTime - want) > tol) s.v.currentTime = want; }
+    }
+    this.draw();
+    requestAnimationFrame(this.tick);
+  }
+  allEvents(filter) {
+    const out = [];
+    this.slots.forEach((s, i) => { for (const e of s.ep.events || []) {
+      if (!eventPasses(e, filter) || e.k1 < s.start) continue;
+      out.push({ t: this.timeOf(s, Math.max(e.k0, s.start)), e, i }); } });
+    return out.sort((a, b) => a.t - b.t);
+  }
+  jumpEvent(d) {
+    const evs = this.allEvents(this.evSel.value);
+    if (!evs.length) return;
+    this.pause();
+    const t = this.t;
+    const hit = d > 0 ? evs.find(x => x.t > t + 1e-3) : evs.slice().reverse().find(x => x.t < t - 1e-3);
+    if (hit) { this.focus = hit.i; this.markFocus(); this.seek(hit.t + 1e-4); renderJump(); }
+  }
+  draw() {
+    this.scrub.value = String(Math.round(this.t / this.D * 1000));
+    const f = this.slots[this.focus];
+    this.read.textContent = this.t.toFixed(2) + " s" + (f ? " · step " + this.frameOf(f) : "");
+    for (const s of this.slots) { drawTrace(s, this); drawCaption(s, this); }
+    markJump();
+  }
+}
+const aspect = ep => { const a = ep.aspect || D.video_aspect || [16, 9]; return a[0] + " / " + a[1]; };
+function eventPasses(e, f) {
+  if (!f || f === "all") return true;
+  if (f.indexOf("track:") === 0) return ((D.event_kinds[e.kind] || {}).track) === f.slice(6);
+  return e.kind === f;
+}
+
+/* ------------------------------------------------------------------------------------------- lanes and tracks */
+const LANE_ON = {};
+function laneList() { return (D.lanes || []).filter(L => LANE_ON[L.key] !== false); }
+function trackList() { return (D.tracks || []).filter(T => LANE_ON["track:" + T.key] !== false); }
+function kindsOfTrack(T, ep) {
+  const kinds = Object.keys(D.event_kinds).filter(k => D.event_kinds[k].track === T.key);
+  if (T.rows === "single") return [null];
+  return kinds;
+}
+function layoutOf(ep) {
+  const rows = [];
+  let y = 2;
+  for (const L of laneList()) {
+    let h = L.height || (L.kind === "bits" ? 6 * (L.series || []).length + 4 : L.kind === "band" ? 10 : 34);
+    rows.push({ L, y, h: h }); y += h + 5;
+  }
+  for (const T of trackList()) {
+    const ks = kindsOfTrack(T, ep), rh = T.row_height || (T.rows === "single" ? 14 : 6);
+    rows.push({ T, ks, y, h: ks.length * rh + 2, rh }); y += ks.length * rh + 2 + 5;
+  }
+  return { rows, H: y + 14 };
+}
+function drawTrace(s, bench) {
+  const cv = s.cv, ep = s.ep, dpr = window.devicePixelRatio || 1;
+  const lay = layoutOf(ep);
+  if (cv.style.height !== lay.H + "px") cv.style.height = lay.H + "px";
+  const W = cv.clientWidth, H = lay.H;
+  if (!W) return;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const ink = css("--ink"), muted = css("--muted"), soft = css("--soft"), line = css("--line"), panel = css("--panel"), srcC = tok(srcOf(ep).color);
+  const X = k => bench.timeOf(s, k) / bench.D * W;
+  const a = s.start, b = ep.n - 1, dx = Math.max(1, W / bench.D / s.fps);
+  if (bench.A != null && bench.B != null) { g.fillStyle = css("--loop"); g.fillRect(bench.A / bench.D * W, 0, (bench.B - bench.A) / bench.D * W, H); }
+  const mono = css("--f-mono");
+  g.textBaseline = "top";
+  const k = bench.frameOf(s);
+  for (const row of lay.rows) {
+    g.fillStyle = soft; g.fillRect(X(a), row.y, X(b) - X(a) + dx, row.h);
+    if (row.L) drawLane(g, row, ep, X, a, b, dx, srcC, ink, line, k);
+    else drawTrack(g, row, ep, X, a, b, dx, ink);
+    g.font = "10px " + mono;
+    const lab = row.L ? laneLabel(row.L, ep, k) : row.T.label;
+    g.fillStyle = panel; g.globalAlpha = .78; g.fillRect(1, row.y, g.measureText(lab).width + 5, 11); g.globalAlpha = 1;
+    g.fillStyle = muted; g.fillText(lab, 3, row.y + 1);
+  }
+  for (const m of ep.markers || []) {                      // markers: vertical lines through every lane
+    if (m.k < a) continue;
+    const mk = D.marker_kinds[m.kind] || {}, x = X(m.k) + dx / 2;
+    g.strokeStyle = tok(mk.color || "muted"); g.lineWidth = 1.3; g.setLineDash(mk.dash ? [4, 3] : []);
+    g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H - 13); g.stroke(); g.setLineDash([]);
+  }
+  g.font = "10px " + mono; g.textBaseline = "bottom";
+  let lx = -1e9;
+  for (const m of (ep.markers || []).slice().sort((p, q) => p.k - q.k)) {
+    if (m.k < a) continue;
+    const mk = D.marker_kinds[m.kind] || {}, t = m.label || mk.label || m.kind, x = X(m.k) + 2;
+    if (x < lx + 4) continue;
+    g.fillStyle = tok(mk.color || "muted"); g.fillText(t, Math.min(x, W - g.measureText(t).width - 2), H - 1);
+    lx = x + g.measureText(t).width;
+  }
+  const x = X(k) + dx / 2;                                  // the cursor
+  g.strokeStyle = ink; g.lineWidth = 1.5; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H - 13); g.stroke();
+}
+function laneLabel(L, ep, k) {
+  let s = L.label;
+  if (L.kind === "line" || L.kind === "area") {
+    const vals = (L.series || []).map(z => valAt(ep, z.ch, k)).filter(v => v != null);
+    if (vals.length) s += "  " + vals.map(v => fmt(v * (L.scale || 1), L.fmt)).join(" / ") + (L.units ? " " + L.units : "");
+  }
+  return s;
+}
+function drawLane(g, row, ep, X, a, b, dx, srcC, ink, line, kNow) {
+  const L = row.L, y0 = row.y, h = row.h;
+  if (L.shade) {                                           // a bit channel shaded behind the lane
+    const c = chan(ep, L.shade);
+    if (typeof c === "string") { g.fillStyle = tok(L.shade_color || "--shade");
+      for (let k = a; k <= b; k++) if (c.charAt(k) === "1") g.fillRect(X(k), y0, dx, h); }
+  }
+  if (L.kind === "line" || L.kind === "area") {
+    const lo = L.min, hi = L.max, sc = L.scale || 1;
+    const Y = v => y0 + h - (Math.max(lo, Math.min(hi, v * sc)) - lo) / (hi - lo) * h;
+    g.strokeStyle = line; g.setLineDash([3, 3]); g.lineWidth = 1;
+    for (const r of L.refs || []) { if (r < lo || r > hi) continue; const yy = y0 + h - (r - lo) / (hi - lo) * h;
+      g.beginPath(); g.moveTo(X(a), yy); g.lineTo(X(b) + dx, yy); g.stroke(); }
+    g.setLineDash([]);
+    for (const sr of L.series || []) {
+      const c = chan(ep, sr.ch); if (!Array.isArray(c)) continue;
+      const col = sr.color ? tok(sr.color) : srcC;
+      if (L.kind === "area") {
+        g.fillStyle = col; g.globalAlpha = .5; g.beginPath(); g.moveTo(X(a), Y(Math.max(lo, 0)));
+        for (let k = a; k <= b; k++) if (c[k] != null) g.lineTo(X(k) + dx / 2, Y(c[k]));
+        g.lineTo(X(b) + dx / 2, Y(Math.max(lo, 0))); g.closePath(); g.fill(); g.globalAlpha = 1;
+      } else {
+        g.strokeStyle = col; g.lineWidth = sr.width || 1.5; g.beginPath(); let pen = false;
+        for (let k = a; k <= b; k++) { if (c[k] == null) { pen = false; continue; }
+          const xx = X(k) + dx / 2, yy = Y(c[k]); if (pen) g.lineTo(xx, yy); else g.moveTo(xx, yy); pen = true; }
+        g.stroke();
+      }
+    }
+  } else if (L.kind === "bits" || L.kind === "band") {
+    const ser = L.series || [], rh = (h - 2) / Math.max(1, ser.length);
+    ser.forEach((sr, i) => {
+      const c = chan(ep, sr.ch); if (typeof c !== "string") return;
+      g.fillStyle = sr.color ? tok(sr.color) : ink;
+      const yy = y0 + 1 + i * rh;
+      for (const [k0, k1] of bitRuns(c, a, b)) g.fillRect(X(k0), yy + (L.kind === "band" ? 0 : rh * 0.15), X(k1) - X(k0) + dx, L.kind === "band" ? rh : rh * 0.7);
+    });
+  }
+}
+function bitRuns(c, a, b) { const out = []; let k = a;
+  while (k <= b) { if (c.charAt(k) === "1") { const s = k; while (k <= b && c.charAt(k) === "1") k++; out.push([s, k - 1]); } else k++; }
+  return out; }
+function drawTrack(g, row, ep, X, a, b, dx, ink) {
+  const T = row.T, evs = (ep.events || []).filter(e => (D.event_kinds[e.kind] || {}).track === T.key);
+  if (!evs.length && T.empty) { g.font = "10px " + css("--f-mono"); g.fillStyle = css("--muted");
+    g.fillText("· " + T.empty, Math.max(X(a), g.measureText(T.label).width + 10), row.y + 1); }
+  let alt = 0;
+  for (const e of evs) {
+    if (e.k1 < a) continue;
+    const ek = D.event_kinds[e.kind] || {}, ri = T.rows === "single" ? 0 : row.ks.indexOf(e.kind);
+    if (ri < 0) continue;
+    const yy = row.y + 1 + ri * row.rh, x0 = X(Math.max(a, e.k0)), w = X(e.k1) - x0 + dx;
+    g.fillStyle = tok(ek.color || "e7");
+    if (ek.instant || e.k0 === e.k1 && ek.instant !== false && T.rows === "single") {
+      g.globalAlpha = .9; g.fillRect(x0 + dx / 2 - 1, yy, 2, row.rh - 2); g.globalAlpha = 1; continue;
+    }
+    g.globalAlpha = T.rows === "single" ? (alt++ % 2 ? .55 : .85) : .9;
+    g.fillRect(x0, yy, Math.max(1.5, w), row.rh - (T.rows === "single" ? 2 : 1));
+    g.globalAlpha = 1;
+    if (T.rows === "single" && w > 26) {
+      g.font = "9.5px " + css("--f-mono"); g.fillStyle = css("--bg"); const t = e.label || ek.label || e.kind;
+      let s = t; while (s.length > 1 && g.measureText(s).width > w - 4) s = s.slice(0, -1);
+      g.fillText(s, x0 + 2, yy + 1);
+    }
+  }
+}
+function eventsAt(ep, k, track) { return (ep.events || []).filter(e => e.k0 <= k && k <= e.k1 && (!track || (D.event_kinds[e.kind] || {}).track === track)); }
+function hoverTrace(slot, ev) {
+  const lay = layoutOf(slot.ep), r = slot.cv.getBoundingClientRect(), y = ev.clientY - r.top;
+  const row = lay.rows.find(q => y >= q.y && y <= q.y + q.h);
+  const t = (ev.clientX - r.left) / r.width * bench.D, k = bench.frameOf(slot, t);
+  if (!row || !row.T) { showTip(ev, "step " + k + laneValues(slot.ep, k)); return; }
+  let es = eventsAt(slot.ep, k, row.T.key);
+  if (row.T.rows !== "single") { const ri = Math.floor((y - row.y - 1) / row.rh); es = es.filter(e => e.kind === row.ks[ri]); }
+  if (!es.length) { showTip(ev, "step " + k + " · " + row.T.label + ": none here"); return; }
+  showTip(ev, es.map(e => eventText(e, true)).join("\n\n"));
+}
+function laneValues(ep, k) {
+  const parts = [];
+  for (const L of laneList()) for (const sr of L.series || []) {
+    const v = valAt(ep, sr.ch, k); if (v == null) continue;
+    parts.push((sr.label || L.label) + " " + (L.kind === "bits" || L.kind === "band" ? (v ? "1" : "0") : fmt(v * (L.scale || 1), L.fmt) + (L.units ? " " + L.units : "")));
+  }
+  return parts.length ? "\n" + parts.join("\n") : "";
+}
+function eventText(e, long) {
+  const ek = D.event_kinds[e.kind] || {};
+  const span = e.k0 === e.k1 ? "step " + e.k0 : "steps " + e.k0 + "–" + e.k1 + " (" + (e.k1 - e.k0 + 1) + ")";
+  let s = (ek.label || e.kind) + " · " + span + "\n" + (e.label || "");
+  if (long && e.detail) s += "\n" + (e.detail.length > 900 ? e.detail.slice(0, 900) + " …" : e.detail);
+  return s;
+}
+function drawCaption(s, bench) {
+  const k = bench.frameOf(s), ep = s.ep, parts = [];
+  for (const T of D.tracks || []) if (T.caption) for (const e of eventsAt(ep, k, T.key)) {
+    const ek = D.event_kinds[e.kind] || {};
+    parts.push([ek.label || e.kind, e.label || "", e.say || ""]);
+  }
+  const key = k + "|" + parts.map(p => p.join("|")).join("||");
+  if (s.capKey === key) return; s.capKey = key;
+  s.cap.replaceChildren(el("span", {}, "step " + k + "  "));
+  if (!parts.length) { s.cap.append(el("span", {}, (D.caption_idle || ""))); return; }
+  for (const [kl, lab, say] of parts) { s.cap.append(el("b", {}, lab || kl)); if (say) s.cap.append(el("span", {}, " — " + say)); s.cap.append(el("br")); }
+}
+
+/* ------------------------------------------------------------------------------------------- stats, verdicts */
+function statsList(ep) {
+  const dl = el("dl", { class: "stats" }), more = el("dl", { class: "stats" });
+  for (const S of D.stats || []) {
+    const v = (ep.stats || {})[S.key];
+    if (v === undefined && S.hide_missing !== false) continue;
+    const hi = S.flag_above != null && typeof v === "number" && v > S.flag_above;
+    (S.more ? more : dl).append(el("div", { title: S.def || "" }, el("dt", {}, S.label), el("dd", { class: hi ? "hi" : "" }, fmt(v, S.fmt) + (v != null && S.units ? " " + S.units : ""))));
+  }
+  if (!more.children.length) return dl;
+  const det = el("details", { class: "more" }, el("summary", {}, "More numbers (" + more.children.length + ")"), more);
+  det.open = !!ST.moreOpen;
+  det.addEventListener("toggle", () => { ST.moreOpen = det.open; for (const d of document.querySelectorAll("#slots details.more")) d.open = det.open; });
+  return el("div", { style: "display:grid; gap:6px" }, dl, det);
+}
+const VLAB = { good: "good", micro: "micro-adjusts", bad: "bad" };
+function verdictWidget(ep) {
+  if (D.verdicts === false) return null;
+  const cur = VER[ep.id] || {}, saved = el("span", { class: "saved" }, cur.v ? "saved " + (cur.at || "") : "");
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "Verdict on " + ep.id });
+  const note = el("input", { type: "text", id: "note-" + ep.id, placeholder: "note", value: cur.note || "", "aria-label": "Verdict note" });
+  const put = async v => {
+    const d = new Date(), p2 = x => String(x).padStart(2, "0");
+    const rec = v ? { v, note: note.value, at: d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes()) } : null;
+    let ok = false;
+    try { ok = await Promise.resolve(window.VERDICTS.save(ep.id, rec)); } catch (e) { ok = false; }
+    if (rec) VER[ep.id] = rec; else delete VER[ep.id];
+    for (const b of seg.children) b.setAttribute("aria-pressed", String(!!rec && b.dataset.v === rec.v));
+    saved.textContent = ok ? (rec ? "saved " + rec.at : "cleared") : "not saved (storage unavailable): use Copy verdicts";
+    renderTable(false);
+  };
+  for (const v of ["good", "micro", "bad"]) seg.append(el("button", { "data-v": v, "aria-pressed": String(cur.v === v),
+    onclick: () => put((VER[ep.id] || {}).v === v ? null : v) }, VLAB[v]));
+  note.addEventListener("change", () => { const c = VER[ep.id]; if (c && c.v) put(c.v); });
+  return el("div", { class: "verdict" }, seg, note, saved);
+}
+
+/* ------------------------------------------------------------------------------------------- groups and table */
+const ST = { group: null, cols: {}, ref: {}, sort: 0, filters: {}, sortCol: null, sortDir: 1 };
+let bench;
+function groupKeys(g) { return g.keys || {}; }
+function visibleGroups() {
+  const F = ST.filters;
+  let gs = GROUPS.filter(g => Object.keys(F).every(f => F[f] === "__all" || String(groupKeys(g)[f]) === F[f]));
+  const sorts = (D.table && D.table.sorts) || [];
+  const cmp = (x, y) => (x == null) - (y == null) || (x < y ? -1 : x > y ? 1 : 0);
+  if (ST.sortCol) gs = gs.slice().sort((p, q) => ST.sortDir * cmp(groupKeys(p)[ST.sortCol], groupKeys(q)[ST.sortCol]));
+  else if (sorts[ST.sort]) {
+    const by = sorts[ST.sort].by || [];
+    const key = g => by.map(b => {
+      if (b.field) return groupKeys(g)[b.field];
+      const eps = g.columns.map(i => EP[i]).filter(e => e.src === b.src);
+      const vals = eps.map(e => (e.stats || {})[b.stat]).filter(v => typeof v === "number");
+      return vals.length ? (b.desc ? -Math.max(...vals) : Math.min(...vals)) : null;
+    });
+    gs = gs.slice().sort((p, q) => { const a = key(p), b2 = key(q); for (let i = 0; i < a.length; i++) { const c = cmp(a[i], b2[i]); if (c) return c; } return 0; });
+  }
+  return gs;
+}
+function renderFilters() {
+  const box = $("#filters"); box.replaceChildren();
+  const T = D.table || {};
+  for (const f of T.filters || []) {
+    const vals = Array.from(new Set(GROUPS.map(g => groupKeys(g)[f.key]).filter(v => v != null).map(String))).sort();
+    const sel = el("select", { id: "f-" + f.key, onchange: e => { ST.filters[f.key] = e.target.value; renderTable(true); } },
+      el("option", { value: "__all" }, "All"), ...vals.map(v => el("option", { value: v }, v)));
+    ST.filters[f.key] = "__all";
+    box.append(el("label", { class: "inl", for: "f-" + f.key }, f.label, sel));
+  }
+  if ((T.sorts || []).length) {
+    const sel = el("select", { id: "gsort", onchange: e => { ST.sort = +e.target.value; ST.sortCol = null; renderTable(true); } },
+      ...T.sorts.map((s, i) => el("option", { value: i }, s.label)));
+    box.append(el("label", { class: "inl", for: "gsort" }, "Sort", sel));
+  }
+  box.append(el("span", { class: "note", id: "gcount" }));
+  box.append(el("button", { class: "btn", onclick: exportVerdicts, title: "Copy every verdict as JSON" }, "Copy verdicts"));
+}
+function renderTable(rebuildIfHidden) {
+  const T = D.table || {}, cols = T.columns || [], gs = visibleGroups();
+  const present = new Set(); for (const g of gs) for (const i of g.columns) if (EP[i]) present.add(EP[i].src);
+  const srcs = (T.sources || Object.keys(D.sources)).filter(s => present.has(s));
+  const thead = $("#gtable thead"), tb = $("#gtable tbody");
+  thead.replaceChildren(el("tr", {}, ...cols.map(c => el("th", { class: "sortable", "aria-sort": ST.sortCol === c.key ? (ST.sortDir > 0 ? "ascending" : "descending") : null,
+      onclick: () => { ST.sortDir = ST.sortCol === c.key ? -ST.sortDir : 1; ST.sortCol = c.key; renderTable(false); } }, c.label)),
+    ...srcs.map(s => el("th", {}, (D.sources[s] || {}).short || (D.sources[s] || {}).label || s))));
+  tb.replaceChildren();
+  $("#gcount") && ($("#gcount").textContent = gs.length + " of " + GROUPS.length + " " + (T.noun || "groups"));
+  for (const g of gs) {
+    const cells = srcs.map(s => {
+      const eps = g.columns.concat(g.show_refs_in_table ? (g.refs || []) : []).map(i => EP[i]).filter(e => e && e.src === s);
+      if (!eps.length) return el("td", { class: "o note" }, "–");
+      return el("td", { class: "o" }, ...eps.map(e => el("span", { class: "cl" }, el("span", { class: "mk " + ((e.status || {}).tone || "") }),
+        e.summary || e.id, VER[e.id] ? el("span", { class: "vd " + VER[e.id].v, title: VLAB[VER[e.id].v] }, VER[e.id].v.charAt(0).toUpperCase()) : null)));
+    });
+    tb.append(el("tr", { tabindex: "0", "aria-selected": String(g.id === ST.group), "data-g": g.id, onclick: () => pickGroup(g.id),
+      onkeydown: e => { if (e.key === "Enter") pickGroup(g.id); } },
+      ...cols.map(c => el("td", { class: c.mono ? "o" : "" }, groupKeys(g)[c.key] == null ? "–" : String(groupKeys(g)[c.key]))), ...cells));
+  }
+  if (rebuildIfHidden && gs.length && !gs.some(g => g.id === ST.group)) pickGroup(gs[0].id);
+}
+function pickGroup(id, opts) {
+  opts = opts || {};
+  ST.group = id;
+  for (const tr of $("#gtable tbody").children) tr.setAttribute("aria-selected", String(tr.dataset.g === id));
+  renderGroup(opts);
+}
+function colsOf(g) {
+  if (!ST.cols[g.id]) { const on = {}; for (const c of g.columns) on[c] = !(g.hidden || []).includes(c); ST.cols[g.id] = on; }
+  return ST.cols[g.id];
+}
+function renderGroup(opts) {
+  const g = GBY[ST.group]; if (!g) return;
+  const on = colsOf(g), gb = $("#groupbar");
+  gb.replaceChildren(el("h2", {}, g.label || g.id));
+  if (g.sub) gb.append(el("p", { class: "note" }, g.sub));
+  const chips = el("div", { class: "chips" }, el("span", { class: "note" }, "Columns"));
+  for (const id of g.columns) {
+    const e = EP[id], m = srcOf(e);
+    chips.append(el("label", { class: "chk", for: "col-" + id }, el("input", { type: "checkbox", id: "col-" + id, checked: on[id],
+      onchange: ev => { on[id] = ev.target.checked; buildBench(true); } }), el("span", { class: "sw", style: "--c: " + tok(m.color) }), e.col_label || m.short || m.label));
+  }
+  gb.append(chips);
+  const refs = (g.refs || []).filter(i => EP[i]);
+  if (refs.length) {
+    if (!(ST.group in ST.ref)) ST.ref[ST.group] = "";
+    const sel = el("select", { id: "refpick", onchange: e => { ST.ref[ST.group] = e.target.value; buildBench(true); } },
+      el("option", { value: "" }, "None"), ...refs.map(i => el("option", { value: i, selected: ST.ref[ST.group] === i }, (srcOf(EP[i]).short || srcOf(EP[i]).label) + " · " + (EP[i].summary || i))));
+    gb.append(el("label", { class: "inl", for: "refpick" }, g.refs_label || "Reference column", sel));
+  }
+  buildAlignOptions(g);
+  buildBench(false, opts.k, opts.focusId);
+}
+function buildAlignOptions(g) {
+  const eps = g.columns.concat(g.refs || []).map(i => EP[i]).filter(Boolean);
+  const kinds = Object.keys(D.marker_kinds).filter(k => D.marker_kinds[k].align !== false && eps.some(e => markersOf(e, k).length));
+  const sel = bench.alignSel, want = bench.align !== "start" && kinds.includes(bench.align) ? bench.align : (g.align && kinds.includes(g.align) ? g.align : "start");
+  sel.replaceChildren(el("option", { value: "start" }, "at the start"), ...kinds.map(k => el("option", { value: k }, "at " + (D.marker_kinds[k].label || k))));
+  sel.value = want; bench.align = want;
+}
+function buildBench(keepT, k, focusId) {
+  const g = GBY[ST.group]; if (!g) return;
+  const on = colsOf(g);
+  const specs = g.columns.filter(i => on[i]).map(i => ({ ep: EP[i] }));
+  if (ST.ref[g.id]) specs.push({ ep: EP[ST.ref[g.id]], ref: true });
+  if (focusId) bench.focus = Math.max(0, specs.findIndex(s => s.ep.id === focusId));
+  bench.setSlots(specs, keepT ? bench.t : null);
+  if (k != null && bench.slots[bench.focus]) bench.seek(bench.timeOf(bench.slots[bench.focus], k) + 1e-4);
+  renderJump();
+}
+function renderJump() {
+  const box = $("#jump"), s = bench.slots[bench.focus];
+  box.replaceChildren();
+  if (!s) return;
+  const f = bench.evSel.value;
+  const evs = (s.ep.events || []).filter(e => eventPasses(e, f)).slice().sort((p, q) => p.k0 - q.k0);
+  box.append(el("div", { class: "controls" }, el("h3", {}, "Events · " + (srcOf(s.ep).short || srcOf(s.ep).label) + " · " + s.ep.id),
+    el("span", { class: "note" }, evs.length + " shown (filter: " + bench.evSel.options[bench.evSel.selectedIndex].text + "). Click a slot to list its events; click an event to jump to it.")));
+  const ol = el("ol", { id: "jumplist" });
+  for (const e of evs) {
+    const ek = D.event_kinds[e.kind] || {};
+    ol.append(el("li", { tabindex: "0", "data-k0": e.k0, "data-k1": e.k1,
+      onclick: () => { bench.pause(); bench.seek(bench.timeOf(s, Math.max(e.k0, s.start)) + 1e-4); },
+      onkeydown: ev => { if (ev.key === "Enter") { bench.pause(); bench.seek(bench.timeOf(s, Math.max(e.k0, s.start)) + 1e-4); } } },
+      el("span", { class: "k" }, e.k0 === e.k1 ? String(e.k0) : e.k0 + "–" + e.k1),
+      el("span", { class: "sw", style: "--c: " + tok(ek.color || "e7") }),
+      el("span", {}, el("b", {}, e.label || ek.label || e.kind), e.detail ? el("div", { class: "d" }, e.detail.length > 600 ? e.detail.slice(0, 600) + " …" : e.detail) : null)));
+  }
+  box.append(ol);
+  markJump();
+}
+function markJump() {
+  const s = bench && bench.slots[bench.focus], ol = $("#jumplist"); if (!s || !ol) return;
+  const k = bench.frameOf(s);
+  for (const li of ol.children) li.classList.toggle("cur", +li.dataset.k0 <= k && k <= +li.dataset.k1);
+}
+function buildEventFilter() {
+  const sel = bench.evSel;
+  sel.replaceChildren(el("option", { value: "all" }, "all events"),
+    ...(D.tracks || []).map(T => el("option", { value: "track:" + T.key }, T.label)),
+    ...Object.keys(D.event_kinds).map(k => el("option", { value: k }, "  " + (D.event_kinds[k].label || k))));
+  sel.value = D.default_event_filter || "all";
+  sel.addEventListener("change", () => { renderJump(); });
+}
+function renderLaneChips() {
+  const box = $("#lanechips"); box.replaceChildren();
+  const items = (D.lanes || []).map(L => [L.key, L.label]).concat((D.tracks || []).map(T => ["track:" + T.key, T.label]));
+  for (const [key, lab] of items) {
+    if (!(key in LANE_ON)) LANE_ON[key] = !((D.lanes_off || []).includes(key));
+    box.append(el("label", { class: "chk", for: "lane-" + key.replace(/[^a-z0-9]/gi, "_") }, el("input", { type: "checkbox", id: "lane-" + key.replace(/[^a-z0-9]/gi, "_"),
+      checked: LANE_ON[key], onchange: e => { LANE_ON[key] = e.target.checked; bench.draw(); } }), lab));
+  }
+}
+
+/* ------------------------------------------------------------------------------------------- distribution */
+function renderDist() {
+  const ms = (D.dist && D.dist.metrics) || (D.stats || []).filter(s => s.dist !== false).map(s => ({ key: s.key, label: s.label, units: s.units, fmt: s.fmt }));
+  const msel = $("#dmetric");
+  if (!msel.options.length) { for (const m of ms) msel.append(el("option", { value: m.key }, m.label)); msel.onchange = renderDist; }
+  const M = ms.find(m => m.key === msel.value) || ms[0]; if (!M) return;
+  const srcs = Object.keys(D.sources).filter(s => Object.values(EP).some(e => e.src === s && typeof (e.stats || {})[M.key] === "number"));
+  const all = Object.values(EP).filter(e => typeof (e.stats || {})[M.key] === "number");
+  const vals = all.map(e => e.stats[M.key]);
+  let lo = Math.min(0, ...vals), hi = Math.max(1e-9, ...vals); if (hi === lo) hi = lo + 1;
+  const W = 1100, rowH = 32, padL = 250, padR = 24, H = srcs.length * rowH + 50;
+  const X = v => padL + (v - lo) / (hi - lo) * (W - padL - padR);
+  const ns = "http://www.w3.org/2000/svg";
+  const sv = (tag, at, txt) => { const e = document.createElementNS(ns, tag); for (const k of Object.keys(at || {})) e.setAttribute(k, at[k]); if (txt != null) e.textContent = txt; return e; };
+  const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": M.label + " per episode, by source" });
+  const ticks = niceTicks(lo, hi, 6);
+  for (const v of ticks) { svg.append(sv("line", { x1: X(v), x2: X(v), y1: 8, y2: srcs.length * rowH + 12, stroke: css("--soft") }));
+    svg.append(sv("text", { x: X(v), y: srcs.length * rowH + 28, "text-anchor": "middle" }, fmt(v, M.fmt))); }
+  srcs.forEach((s, ri) => {
+    const cy = 10 + ri * rowH + rowH / 2, es = all.filter(e => e.src === s), meta = D.sources[s];
+    svg.append(sv("text", { x: 0, y: cy + 4, class: "lab" }, meta.short || meta.label));
+    svg.append(sv("text", { x: padL - 10, y: cy + 4, "text-anchor": "end" }, "n " + es.length));
+    let seed = 7;
+    for (const e of es) {
+      seed = (seed * 9301 + 49297) % 233280; const j = (seed / 233280 - .5) * (rowH - 12);
+      const c = sv("circle", { cx: X(e.stats[M.key]), cy: cy + j, r: 3.6, fill: tok(meta.color), "fill-opacity": .7, class: "dot", tabindex: "0" });
+      const tip = e.id + " · " + M.label + " " + fmt(e.stats[M.key], M.fmt) + (M.units ? " " + M.units : "") + (e.summary ? "\n" + e.summary : "");
+      c.addEventListener("pointerenter", ev => showTip(ev, tip)); c.addEventListener("pointerleave", hideTip);
+      c.addEventListener("click", () => openEpisode(e.id)); c.addEventListener("keydown", ev => { if (ev.key === "Enter") openEpisode(e.id); });
+      svg.append(c);
+    }
+    const m = median(es.map(e => e.stats[M.key]));
+    if (m != null) svg.append(sv("line", { x1: X(m), x2: X(m), y1: cy - rowH / 2 + 4, y2: cy + rowH / 2 - 4, stroke: css("--ink"), "stroke-width": 2.2 }));
+  });
+  svg.append(sv("text", { x: X((lo + hi) / 2), y: H - 4, "text-anchor": "middle" }, M.label + (M.units ? " (" + M.units + ")" : "")));
+  $("#dist").replaceChildren(svg);
+  $("#dtable thead").replaceChildren(el("tr", {}, ...["Source", "Episodes", "Median", "Min", "Max"].map(h => el("th", {}, h))));
+  $("#dtable tbody").replaceChildren(...srcs.map(s => { const v = all.filter(e => e.src === s).map(e => e.stats[M.key]);
+    return el("tr", {}, el("td", {}, D.sources[s].label), el("td", { class: "o" }, String(v.length)), el("td", { class: "o" }, fmt(median(v), M.fmt)),
+      el("td", { class: "o" }, fmt(Math.min(...v), M.fmt)), el("td", { class: "o" }, fmt(Math.max(...v), M.fmt))); }));
+}
+function niceTicks(lo, hi, n) {
+  const span = hi - lo, step0 = Math.pow(10, Math.floor(Math.log10(span / n))), err = span / n / step0;
+  const step = step0 * (err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1), out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+
+/* ------------------------------------------------------------------------------------------- definitions */
+function renderDefs() {
+  const box = $("#defs"); box.replaceChildren();
+  const sec = (title, items) => { const ul = el("ul"); for (const it of items) ul.append(el("li", {}, el("b", {}, it[0] + ". "), it[1] || ""));
+    box.append(el("div", {}, el("h3", {}, title), ul)); };
+  for (const S of D.definitions || []) sec(S.title, (S.items || []).map(i => [i.term, i.text]));
+  sec("Lanes", (D.lanes || []).map(L => [L.label, (L.def || "") + (L.units ? " Units: " + L.units + "." : "")]));
+  sec("Event tracks", Object.keys(D.event_kinds).map(k => [D.event_kinds[k].label || k, D.event_kinds[k].def || ""]));
+  sec("Markers", Object.keys(D.marker_kinds).map(k => [D.marker_kinds[k].label || k, D.marker_kinds[k].def || ""]));
+  sec("Per-episode numbers", (D.stats || []).map(S => [S.label, S.def || ""]));
+  sec("Keys and links", [["space", "play / pause"], ["← →", "one frame of the focused slot (click a slot to focus it)"], ["shift + ← →", "ten frames"],
+    ["n / N", "next / previous event (the event filter applies)"], ["a / b / l", "set loop start / end, toggle the loop"],
+    ["Links", "Copy link puts #ep--<id>--<step> (plus visible column ids) in the address: a link opens that episode's group at that step. #compare, #dist and #defs open a view."],
+    ["Verdicts", "Kept " + (window.VERDICTS.where || "by the page's verdict store") + ". Copy verdicts copies all of them as JSON."]]);
+  if (D.provenance) box.append(el("div", {}, el("h3", {}, "Provenance"), el("p", { class: "note", style: "white-space: pre-wrap; overflow-wrap: anywhere" }, D.provenance)));
+}
+
+/* ------------------------------------------------------------------------------------------- links, tabs, keys */
+function copyLink() {
+  const s = bench.slots[bench.focus]; if (!s) return;
+  const g = GBY[ST.group], on = colsOf(g), cols = g.columns.filter(i => on[i] && i !== s.ep.id);
+  const h = ["ep", s.ep.id, String(bench.frameOf(s))].concat(cols).join("--");
+  try { history.replaceState(null, "", "#" + h); } catch (e) { location.hash = h; }
+  const url = location.href, btn = $("#copylink");
+  const done = t => { btn.textContent = t; setTimeout(() => { btn.textContent = "Copy link"; }, 1600); };
+  try { navigator.clipboard.writeText(url).then(() => done("Copied"), () => done("Link in address bar")); } catch (e) { done("Link in address bar"); }
+}
+function parseHash() {
+  const h = decodeURIComponent((location.hash || "").slice(1));
+  if (!h) return null;
+  if (["compare", "dist", "defs"].includes(h)) return { view: h };
+  if (h.indexOf("ep--") === 0) { const p = h.split("--"); return { ep: p[1], k: p[2] != null && p[2] !== "" ? +p[2] : null, cols: p.slice(3) }; }
+  if (h.indexOf("=") > 0) { const q = {}; for (const kv of h.split("&")) { const i = kv.indexOf("="); if (i > 0) q[kv.slice(0, i)] = kv.slice(i + 1); }
+    return { ep: q.ep, k: q.k != null ? +q.k : null, cols: q.cols ? q.cols.split(",") : [], view: q.view }; }
+  return null;
+}
+function applyHash() {
+  const p = parseHash(); if (!p) return;
+  if (p.view && !p.ep) { showTab(p.view); return; }
+  if (p.ep && EP[p.ep]) openEpisode(p.ep, p.k, p.cols);
+}
+function openEpisode(id, k, cols) {
+  hideTip(); showTab("compare");
+  let g = GROUPS.find(x => x.columns.includes(id)), asRef = false;
+  if (!g) { g = GROUPS.find(x => (x.refs || []).includes(id)); asRef = true; }
+  if (!g) return;
+  for (const f of Object.keys(ST.filters)) { ST.filters[f] = "__all"; const s = $("#f-" + f); if (s) s.value = "__all"; }
+  renderTable(false);
+  const on = colsOf(g);
+  if (cols && cols.length) for (const c of g.columns) on[c] = c === id || cols.includes(c);
+  if (!asRef) on[id] = true; else ST.ref[g.id] = id;
+  pickGroup(g.id, { k: k, focusId: id });
+  const tr = Array.from($("#gtable tbody").children).find(r => r.dataset.g === g.id); if (tr) tr.scrollIntoView({ block: "nearest" });
+}
+const TABS = ["compare", "dist", "defs"];
+function showTab(name) {
+  for (const t of TABS) { $("#tab-" + t).setAttribute("aria-selected", String(t === name)); $("#view-" + t).hidden = t !== name; }
+  if (name !== "compare" && bench) bench.pause();
+  if (name === "compare" && bench) bench.draw(); if (name === "dist") renderDist();
+}
+function showTip(ev, t) { const tp = $("#tip"); tp.textContent = t; tp.hidden = false;
+  const w = Math.min(360, innerWidth - 24);
+  tp.style.left = Math.max(8, Math.min(ev.clientX + 14, innerWidth - w - 8)) + "px"; tp.style.top = Math.min(ev.clientY + 14, innerHeight - 40) + "px"; }
+function hideTip() { $("#tip").hidden = true; }
+function exportVerdicts() {
+  const txt = JSON.stringify({ page: (D.page || {}).id || null, exported: new Date().toISOString(), verdicts: VER }, null, 1);
+  let ta = $("#vexport");
+  const show = () => { if (!ta) { ta = el("textarea", { id: "vexport", readonly: true, "aria-label": "Verdicts as JSON" }); $("#filters").after(ta); }
+    ta.value = txt; ta.select(); };
+  try { navigator.clipboard.writeText(txt).then(() => { if (ta) ta.value = txt; }, show); } catch (e) { show(); }
+}
+document.addEventListener("keydown", e => {
+  if (!bench || $("#view-compare").hidden || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); bench.toggle(); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); bench.step(e.shiftKey ? -10 : -1); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); bench.step(e.shiftKey ? 10 : 1); }
+  else if (e.key === "n") { bench.jumpEvent(1); } else if (e.key === "N") { bench.jumpEvent(-1); }
+  else if (e.key === "a") { bench.bA.click(); } else if (e.key === "b") { bench.bB.click(); } else if (e.key === "l") { bench.bL.click(); }
+});
+const redrawAll = () => { if (bench) bench.draw(); if (!$("#view-dist").hidden) renderDist(); };
+try { matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redrawAll); } catch (e) { }
+new MutationObserver(redrawAll).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+addEventListener("resize", () => { clearTimeout(redrawAll.t); redrawAll.t = setTimeout(redrawAll, 120); });
+addEventListener("hashchange", applyHash);
+
+async function init(data) {
+  D = data; EP = data.episodes; GROUPS = data.groups || []; D.event_kinds = D.event_kinds || {}; D.marker_kinds = D.marker_kinds || {};
+  for (const id of Object.keys(EP)) EP[id].id = id;
+  if (!GROUPS.length) GROUPS = Object.keys(EP).map(id => ({ id, label: id, columns: [id] }));
+  for (const g of GROUPS) GBY[g.id] = g;
+  const P = D.page || {};
+  if (window.VERDICTS.scope && P.id) window.VERDICTS.scope(P.id);
+  try { VER = (await Promise.resolve(window.VERDICTS.load())) || {}; } catch (e) { VER = {}; }
+  $("#eyebrow").textContent = P.eyebrow || ""; $("#h1").textContent = P.heading || document.title;
+  for (const t of P.lede || []) $("#lede").append(el("p", {}, t));
+  for (const k of Object.keys(D.sources)) $("#legend").append(el("span", {}, el("span", { class: "sw", style: "--c: " + tok(D.sources[k].color) }), D.sources[k].label));
+  for (const k of Object.keys(D.event_kinds)) $("#legend").append(el("span", {}, el("span", { class: "sw", style: "--c: " + tok(D.event_kinds[k].color || "e7") }), D.event_kinds[k].label || k));
+  if (P.notice) $("#head").append(el("div", { class: "pending" }, P.notice));
+  bench = new Bench($("#tr"), $("#slots"));
+  for (const t of TABS) $("#tab-" + t).addEventListener("click", () => showTab(t));
+  buildEventFilter(); renderLaneChips(); renderFilters(); renderDefs();
+  renderTable(false);
+  const first = visibleGroups()[0];
+  if (parseHash()) applyHash(); else if (first) pickGroup(first.id);
+  /* a handle for the console and for scripted checks (browser_check.py) */
+  window.SEV = { get D() { return D; }, get EP() { return EP; }, get GBY() { return GBY; }, get ST() { return ST; },
+    get bench() { return bench; }, pickGroup, showTab, openEpisode, renderDist, visibleGroups };
+}
+fetch("data.json").then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }).then(init)
+  .catch(err => { $("#h1").textContent = "Could not load the episode data";
+    $("#view-compare").prepend(el("div", { class: "pending" }, "data.json did not load (" + err.message + "). Publish it next to this page, or serve the folder with a static server."));
+    console.error(err); });
+</script>

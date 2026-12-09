@@ -1,0 +1,17 @@
+{
+  "name": "synced-episode-viewer",
+  "version": "1.0.0",
+  "description": "Build a page that plays robot or agent episodes side by side on one clock, with per-step telemetry lanes, event spans and verdicts under each video.",
+  "author": {
+    "name": "Cole Wendrowski"
+  },
+  "repository": "https://github.com/blobspire/agent-skills",
+  "homepage": "https://github.com/blobspire/agent-skills/tree/main/plugins/synced-episode-viewer",
+  "license": "MIT",
+  "keywords": [
+    "robotics",
+    "visualization",
+    "video",
+    "evaluation"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "name": "blobspire-skills",
+  "owner": {
+    "name": "Cole Wendrowski"
+  },
+  "description": "Agent skills that held up in daily use: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, and a synced episode viewer.",
+  "plugins": [
+    {
+      "name": "fresh-eyes-review",
+      "source": "./plugins/fresh-eyes-review",
+      "description": "Adversarial review before a change ships: independent reviewers prove bugs by running the code, every finding is reproduced before it's fixed, and fixes are re-reviewed until a round finds nothing blocking."
+    },
+    {
+      "name": "heartbeat",
+      "source": "./plugins/heartbeat",
+      "description": "Keep an unattended agent session working for hours or days: an hourly wake-up inside the prompt cache that reads a state file, revives dead jobs, lands finished work and starts the next step."
+    },
+    {
+      "name": "synced-episode-viewer",
+      "source": "./plugins/synced-episode-viewer",
+      "description": "Build a page that plays robot or agent episodes side by side on one clock, with per-step telemetry lanes, event spans and verdicts under each video."
+    }
+  ]
+}

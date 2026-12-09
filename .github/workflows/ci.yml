@@ -1,0 +1,86 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  repo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: manifests, skills and skills.sh.json agree
+        run: python scripts/check_repo.py
+      - name: changed plugins bump their version
+        if: github.event_name == 'pull_request'
+        run: python scripts/check_repo.py --base "origin/${{ github.base_ref }}"
+      - name: checker tests
+        run: python -m unittest discover -v tests
+
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install -g @anthropic-ai/claude-code
+      - name: validate manifests
+        run: |
+          claude plugin validate --strict .
+          for p in plugins/*/; do claude plugin validate --strict "$p"; done
+      - name: install every plugin from this checkout into a clean config
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude
+        run: |
+          mkdir -p "$CLAUDE_CONFIG_DIR"
+          claude plugin marketplace add "$GITHUB_WORKSPACE"
+          mk=$(jq -r .name .claude-plugin/marketplace.json)
+          for p in plugins/*/; do
+            n=$(basename "$p")
+            v=$(jq -r .version "$p/.claude-plugin/plugin.json")
+            claude plugin install "$n@$mk"
+            test -f "$CLAUDE_CONFIG_DIR/plugins/cache/$mk/$n/$v/skills/$n/SKILL.md"
+            echo "installed $n $v"
+          done
+
+  viewer:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/synced-episode-viewer/skills/synced-episode-viewer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install av numpy pillow esprima
+      - name: H.264 decoding for Firefox (it uses the system's libavcodec)
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+      - name: self-test (builds, decodes and validates a synthetic site)
+        run: python scripts/selftest.py --keep "$RUNNER_TEMP/site"
+      - name: headless Firefox check of the standalone build
+        run: |
+          firefox --version
+          python scripts/browser_check.py "$RUNNER_TEMP/site/_standalone"
+
+  secrets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
