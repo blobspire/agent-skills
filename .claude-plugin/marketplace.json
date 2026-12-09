@@ -6,6 +6,11 @@
   "description": "Agent skills that held up in daily use: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, and a synced episode viewer.",
   "plugins": [
     {
+      "name": "all",
+      "source": "./plugins/all",
+      "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat and synced-episode-viewer. Each one stays its own plugin."
+    },
+    {
       "name": "fresh-eyes-review",
       "source": "./plugins/fresh-eyes-review",
       "description": "Adversarial review before a change ships: independent reviewers prove bugs by running the code, every finding is reproduced before it's fixed, and fixes are re-reviewed until a round finds nothing blocking."
