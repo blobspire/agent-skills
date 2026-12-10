@@ -22,13 +22,20 @@ a job is woken when it ends, so it can fix the job and queue the next one while 
   the queue.
 
 ## Write the job
-The job is a plain bash script, and it runs under systemd, not in your shell:
-- **Environment.** It starts in `$HOME`, with the PATH recorded at install plus `NIGHT_END`, `NIGHT_QUEUE_JOB` and
-  `NIGHT_QUEUE_DIR`. Use absolute paths, and activate any virtual environment yourself.
+The job is a script, and it runs under systemd, not in your shell:
+- **Language.** With no `#!` line it runs with bash. With one it runs as written, flags included (`#!/bin/bash -e`,
+  `#!/usr/bin/env python3`). `add` puts its header lines (`# owner:` …) right after the `#!` line, so use a language
+  where `#` starts a comment.
+- **Environment.** It starts in `$HOME`, with no stdin, no display (`DISPLAY` is unset) and only the PATH recorded
+  at install, plus `NIGHT_END`, `NIGHT_QUEUE_JOB` and `NIGHT_QUEUE_DIR`. Set everything else yourself: absolute
+  paths, the virtual environment, library paths, and the display or headless rendering settings (`MUJOCO_GL=egl`,
+  for example) if your code draws anything.
 - **Deadline.** Finish by `$NIGHT_END` (a Unix time). At that moment the job gets TERM, then KILL if it hasn't
   stopped. Pass the deadline down (a worker's `--end-epoch "$NIGHT_END"`), and checkpoint work that can resume.
-- **Don't detach** (`setsid`, `nohup … &`, `systemd-run`). The deadline and the memory cap can't reach a detached
-  process, and the next job would share the GPU with it.
+- **Background processes.** Wait for anything you start in the background. When the script exits, the runner
+  stops whatever it left running in its process group, so the next job runs alone. Don't detach (`setsid`,
+  `systemd-run`): a detached process escapes both that cleanup and the deadline, and the next job would share the
+  GPU with it.
 - **Outputs** go in your own run directory, never in the queue's directory.
 - **GPU memory.** Check what is free first (`nvidia-smi`): other users' processes may hold some.
 - **Size.** Keep a job to a few hours, so other agents' jobs also run. Split long work into resumable chunks.
@@ -41,9 +48,12 @@ night-queue add job.sh --owner "<your session>" --purpose "<one line: what it is
   [--needs "gpu ~12 GB, 20 min"] [--priority 30] [--name NAME]
 night-queue wait 30_job        # start this in the background, right away
 ```
-- `add` checks the script's syntax and copies it into the queue, so later edits don't change the queued job. It
-  names the job `<priority>_<name>`. The priority is two digits: 50 by default, and lower runs first. `add` also
-  prints the policy and when the job will run. `--owner` and `--purpose` are required and are logged.
+- `add` checks a shell script's syntax and copies it into the queue, so later edits don't change the queued job.
+  It names the job `<priority>_<name>`. The priority is two digits: 50 by default, and lower runs first; jobs with
+  the same priority run in name order. `add` also prints the policy and when the job will run. `--owner` and
+  `--purpose` are required and are logged.
+- To cancel a queued job, delete its file: `rm "$(night-queue where)/queue/<job>.sh"` (its waiter exits 4). To
+  replace it, cancel it and add the new version.
 - Start `night-queue wait <job>` in the background as soon as you queue: in Claude Code, Bash with
   `run_in_background`; elsewhere, any background process your agent hears about when it exits. When it exits, you
   are woken with the job's rc and the last 25 lines of its log. Read them, fix what broke, and queue the next step.
@@ -51,8 +61,11 @@ night-queue wait 30_job        # start this in the background, right away
     runs that night.
   - `wait` exits 0 once the job has run, whatever the job's own rc. It exits 3 if the window ended with the job
     still queued (it stays queued for the next night), and 4 if there is no such job.
-- A job's rc: 0 ok; 124 stopped at the window's end; 137 killed after ignoring TERM; `lost` if its runner died (a
-  reboot). A lost job is recorded, not rerun.
+- A job's rc, as `wait` explains it: 0 ok; 124 or 137 marked "at the window's end" when the deadline stopped it
+  (137: it ignored TERM); 137 before the deadline usually means the memory cap or the kernel's OOM killer; other
+  values above 128 are signals; `lost` means its runner died (a reboot). A lost job is recorded, not rerun.
+- Every run keeps its own log, `logs/<job>.<date>_<time>.log`, so running the same job again doesn't overwrite the
+  last one.
 - Only a live session can be woken. If yours may stop overnight, write what you queued and where its log will be
   into your state file, and pick it up in the morning.
 - In the morning, report what ran, each rc, where the logs are, and what waits for the next night.
@@ -67,10 +80,14 @@ chooses the window and the policy.
 - `install` does four things:
   - copies itself to `~/.local/bin/night-queue`;
   - writes the settings to `~/.config/night-queue/config`;
-  - writes and enables `night-queue.timer`, which fires at the start time and catches up after a reboot;
+  - writes and enables `night-queue.timer`, which fires at the start time, and again two minutes after the user's
+    service manager starts (after a reboot), so a reboot inside the window resumes the night (a job that was
+    running is recorded lost, not rerun);
   - writes `night-queue.service`, with the memory cap and nice 10.
-- Run `install` again with any flag to change that setting; the others are kept. Run it again after this plugin
-  updates, to install the new version.
+- Run `install` again with any flag to change that setting; the others are kept, including hand edits to the
+  config's `NQ_POLL_S`, `NQ_MIN_LEFT_S` (no job starts with less than this left, 600 s) and `NQ_KILL_AFTER_S` (TERM
+  to KILL, 120 s). Run it again after this plugin updates, to install the new version. It records the PATH of the
+  shell you run it from, so run it from a shell whose PATH jobs should get.
 - It needs Linux with a systemd user session and lingering on (otherwise the timer stops when the user logs out;
   `install` warns you). It also needs bash 4+, GNU `date`, `find` and `awk`, `flock` and `timeout`.
 - `night-queue uninstall` removes the timer and the service. It keeps the settings, the command and the queue.
@@ -82,13 +99,14 @@ chooses the window and the policy.
 | `add <script> --owner W --purpose P [--needs N] [--priority NN] [--name X]` | queue a job |
 | `wait <job>` | block until the job ends, then print its rc and the end of its log |
 | `status` | window, policy, timer, running and queued jobs, recent log |
-| `window [--at HH:MM]` | whether a time is inside the window, and when jobs stop |
+| `window [--at [YYYY-MM-DD] HH:MM]` | whether a time is inside the window, and when jobs stop |
 | `where` | the queue directory |
 | `run` | the runner (the timer starts it; inside the window you can start it with `systemctl --user start --no-block night-queue.service`) |
 | `install`, `uninstall`, `version` | setup |
 
-The queue directory holds `queue/`, `running/`, `done/<job>.<date>.rc<N>.sh`, `logs/<job>.<date>.log` and
-`runner.log`. `runner.log` has one line per start and end, with owner, purpose and GPU memory.
+The queue directory holds `queue/`, `running/`, `done/<job>.<date>_<time>.rc<N>.sh`,
+`logs/<job>.<date>_<time>.log` and `runner.log`. `runner.log` has a line for every job queued, started and ended,
+with its owner, purpose and the GPU memory in use at its start.
 
 ## Limits
 - One job at a time. Small jobs aren't packed beside a big one.

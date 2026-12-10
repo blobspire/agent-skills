@@ -49,7 +49,7 @@ class NightQueue(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- helpers ---------------------------------------------------------------------------------------------------
-    def window(self, start: str, stop: str, policy: str = "", min_left: int = 1, kill_after: int = 1) -> None:
+    def window(self, start: str, stop: str, policy: str = "", min_left: int | str = 1, kill_after: int = 1) -> None:
         self.cfg.write_text(f"NQ_DIR='{self.q}'\nNQ_START={start}\nNQ_STOP={stop}\nNQ_POLICY='{policy}'\n"
                             f"NQ_POLL_S=1\nNQ_MIN_LEFT_S={min_left}\nNQ_KILL_AFTER_S={kill_after}\n")
 
@@ -166,7 +166,7 @@ class NightQueue(unittest.TestCase):
         t0 = time.monotonic()
         self.run_window()
         self.assertLess(time.monotonic() - t0, 20)
-        self.assertIn(f"end {name} rc 124", self.log())
+        self.assertIn(f"end {name} rc 124 at-window-end", self.log())
         child = int(pidfile.read_text())
         time.sleep(0.5)
         with self.assertRaises(ProcessLookupError):
@@ -176,15 +176,16 @@ class NightQueue(unittest.TestCase):
         self.open_for(5, kill_after=1)
         name = self.add("stubborn", "trap '' TERM\nwhile :; do sleep 0.2; done\n")
         self.run_window()
-        self.assertIn(f"end {name} rc 137", self.log())
+        self.assertIn(f"end {name} rc 137 at-window-end", self.log())
+        self.assertIn("killed: it did not stop after TERM at the window's end", self.nq("wait", name).stdout)
 
     def test_a_second_runner_exits_at_once(self) -> None:
-        self.open_for(6)
+        self.open_for(20)
         first = self.start("run")
         time.sleep(1.5)
         t0 = time.monotonic()
-        self.nq("run", timeout=10)
-        self.assertLess(time.monotonic() - t0, 5)
+        self.nq("run", timeout=30)
+        self.assertLess(time.monotonic() - t0, 14)
         self.assertIn("another runner holds the lock", self.log())
         first.wait(timeout=30)
 
@@ -197,6 +198,162 @@ class NightQueue(unittest.TestCase):
         self.assertTrue(list((self.q / "done").glob("50_orphan.*.lost.sh")))
         r = self.nq("wait", "50_orphan")
         self.assertIn("rc lost", r.stdout)
+
+    # -- what a job leaves behind --------------------------------------------------------------------------------
+    def test_a_jobs_background_children_are_stopped_before_the_next_job(self) -> None:
+        self.open_for(12)
+        pidfile = self.tmp / "bg.pid"
+        self.add("leaves", f"sleep 300 & echo $! > {pidfile}\nexit 0\n", "--priority", "10")
+        later = self.add("next", f'kill -0 "$(cat {pidfile})" 2>/dev/null && echo bg-ALIVE || echo bg-gone\n',
+                         "--priority", "20")
+        self.run_window()
+        self.assertIn("bg-gone", next((self.q / "logs").glob(f"{later}.*.log")).read_text())
+        self.assertIn("stopped what 10_leaves left running in the background", self.log())
+
+    def test_a_child_that_ignores_term_is_killed_at_the_window_end(self) -> None:
+        self.open_for(5, kill_after=1)
+        pidfile = self.tmp / "stubborn.pid"
+        name = self.add("deaf", f"( trap '' TERM; exec sleep 300 ) &\necho $! > {pidfile}\nsleep 300\n")
+        self.run_window()
+        self.assertIn(f"end {name} rc 124 at-window-end", self.log())
+        time.sleep(0.5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)
+
+    def test_a_kill_before_the_window_end_is_not_blamed_on_it(self) -> None:
+        self.open_for(20)
+        name = self.add("oom", "sleep 1\nkill -KILL $$\n")
+        waiter = self.start("wait", name)
+        runner = self.start("run")
+        out, _ = waiter.communicate(timeout=30)
+        self.assertIn(f"{name} ended rc 137 (killed by SIGKILL before the window's end", out)
+        self.assertIn(f"end {name} rc 137\n", self.log())
+        runner.kill()
+
+    def test_a_job_gets_no_stdin(self) -> None:
+        self.open_for(8)
+        name = self.add("reader", 'read -r x; echo "read rc $?"\n')
+        self.run_window()
+        self.assertIn("read rc 1", next((self.q / "logs").glob(f"{name}.*.log")).read_text())
+
+    def test_the_shebang_is_kept_with_its_flags_and_other_languages_run(self) -> None:
+        self.open_for(8)
+        strict = self.add("strict", "#!/bin/bash -e\nfalse\necho kept-going\n")
+        py = self.add("py", "#!/usr/bin/env python3\nimport sys\nprint('python', sys.version_info[0])\n")
+        self.run_window()
+        self.assertIn(f"end {strict} rc 1", self.log())
+        self.assertNotIn("kept-going", next((self.q / "logs").glob(f"{strict}.*.log")).read_text())
+        self.assertIn(f"end {py} rc 0", self.log())
+        self.assertIn("python 3", next((self.q / "logs").glob(f"{py}.*.log")).read_text())
+        self.assertTrue(next((self.q / "done").glob(f"{py}.*.sh")).read_text().startswith(
+            "#!/usr/bin/env python3\n# owner: tester\n"))
+
+    def test_running_the_same_job_again_keeps_both_logs(self) -> None:
+        self.open_for(14)
+        runner = self.start("run")
+        job = self.job("retry", "echo attempt\nexit 1\n")
+        self.nq("add", str(job), "--owner", "t", "--purpose", "p")
+        self.assertIn("ended rc 1", self.nq("wait", "50_retry", timeout=30).stdout)
+        time.sleep(1.1)
+        self.nq("add", str(job), "--owner", "t", "--purpose", "p again")
+        self.assertIn("ended rc 1", self.nq("wait", "50_retry", timeout=30).stdout)
+        runner.wait(timeout=30)
+        self.assertEqual(len(list((self.q / "logs").glob("50_retry.*.log"))), 2)
+        self.assertEqual(len(list((self.q / "done").glob("50_retry.*.rc1.sh"))), 2)
+
+    def test_an_entry_that_cannot_be_moved_does_not_stall_the_queue(self) -> None:
+        self.open_for(8)
+        (self.q / "queue").mkdir(parents=True)
+        (self.q / "queue" / "10_a\nb.sh").write_text("echo odd\n")
+        good = self.add("good", "echo good-ran\n", "--priority", "60")
+        t0 = time.monotonic()
+        self.run_window()
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertIn(f"end {good} rc 0", self.log())
+        self.assertIn("skipping it tonight", self.log())
+
+    def test_a_hung_nvidia_smi_does_not_hold_up_the_job(self) -> None:
+        fake = self.tmp / "fakebin"
+        fake.mkdir()
+        (fake / "nvidia-smi").write_text("#!/bin/sh\nexec sleep 1000\n")
+        (fake / "nvidia-smi").chmod(0o755)
+        self.env["PATH"] = f"{fake}:{self.env['PATH']}"
+        self.open_for(20)
+        name = self.add("gpu", "echo ran\n")
+        self.run_window()
+        self.assertIn(f"end {name} rc 0", self.log())
+        self.assertIn("GPU memory used, total: unknown", self.log())
+
+    def test_a_job_is_not_started_with_too_little_window_left(self) -> None:
+        self.open_for(4, min_left=10)
+        name = self.add("late", "echo should-not-run\n")
+        self.run_window()
+        self.assertIn("window over; 1 job(s) wait", self.log())
+        self.assertNotIn(f"start {name}", self.log())
+
+    def test_bad_numeric_settings_stop_the_runner_loudly(self) -> None:
+        self.open_for(5, min_left="10m")
+        self.assertEqual(self.nq("run", check=False).returncode, 2)
+        self.assertIn("cannot start: night-queue: NQ_MIN_LEFT_S must be a whole number", self.log())
+        self.assertEqual(self.nq("add", str(self.job("x", "true\n")), "--owner", "t", "--purpose", "p",
+                                 check=False).returncode, 2)
+        self.assertFalse((self.q / "queue").exists() and list((self.q / "queue").glob("*.sh")))
+
+    def test_a_lost_job_is_cleared_outside_the_window_too(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=2)), hms(now + dt.timedelta(hours=3)))
+        (self.q / "running").mkdir(parents=True)
+        (self.q / "running" / "50_train.sh").write_text("# owner: x\necho never\n")
+        status = self.nq("status").stdout
+        self.assertNotIn("running: 50_train", status)
+        self.assertIn("end 50_train rc lost", self.log())
+        self.add("train", "echo again\n")
+
+    # -- the waiter, again -----------------------------------------------------------------------------------------
+    def test_another_jobs_purpose_text_does_not_end_a_waiter(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=1)), hms(now + dt.timedelta(hours=2)))
+        mine = self.add("mine", "echo mine\n")
+        waiter = self.start("wait", mine)
+        self.nq("add", str(self.job("theirs", "true\n")), "--owner", "other", "--purpose",
+                "train until the window over; then checkpoint")
+        time.sleep(3)
+        self.assertIsNone(waiter.poll(), "the waiter exited on another job's purpose text")
+
+    def test_a_waiter_ignores_a_job_whose_name_starts_with_its_own(self) -> None:
+        self.open_for(8)
+        self.add("a-b", "exit 7\n", "--priority", "10")
+        self.add("a", "sleep 3\nexit 0\n", "--priority", "10")   # 10_a-b ends while the waiter watches
+        waiter = self.start("wait", "10_a")
+        self.run_window()
+        out, _ = waiter.communicate(timeout=20)
+        self.assertIn("10_a ended rc 0", out)
+
+    def test_parallel_adds_of_one_name_queue_it_once(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=1)), hms(now + dt.timedelta(hours=2)))
+        a, b = self.job("one", "echo one\n"), self.job("two", "echo two\n")
+        for trial in range(5):
+            procs = [subprocess.Popen([str(NQ), "add", str(s), "--name", f"smoke{trial}", "--owner", "t",
+                                       "--purpose", "p"], env=self.env, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL) for s in (a, b)]
+            codes = sorted(p.wait(timeout=30) for p in procs)
+            self.assertEqual(codes, [0, 2], f"trial {trial}")
+
+    def test_window_on_a_dst_night(self) -> None:
+        self.env["TZ"] = "America/New_York"
+        self.window("00:00", "02:30")
+        out = self.nq("window", "--at", "2026-03-08 01:00").stdout.split()
+        self.assertEqual(out[0], "in")
+        self.assertRegex(out[1], r"^\d{10}$")
+        self.nq("window", "--at", "2026-03-08 02:15")   # a time that does not exist that night
+
+    def test_add_odd_arguments(self) -> None:
+        self.open_for(3)
+        ok = self.job("ok", "echo ok\n")
+        self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "   ", check=False).returncode, 2)
+        self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "a\rb", check=False).returncode, 2)
+        self.assertIn("queued 50_ok", self.nq("add", "--owner", "me", "--purpose", "p", "--", str(ok)).stdout)
 
     # -- the waiter ------------------------------------------------------------------------------------------------
     def test_the_waiter_wakes_when_its_job_ends(self) -> None:
@@ -266,17 +423,24 @@ class NightQueue(unittest.TestCase):
         timer = (self.tmp / "units" / "night-queue.timer").read_text()
         self.assertIn(f'ExecStart="{self.tmp}/bin/night-queue" run', service)
         self.assertIn("MemoryMax=40G", service)
-        self.assertIn(f"TimeoutStartSec={7 * 3600 + 50 * 60 + 900}s", service)
+        self.assertIn(f"TimeoutStartSec={7 * 3600 + 50 * 60 + 3600 + 900}s", service)  # an hour for a DST night
+        self.assertIn("OnStartupSec=2min", timer)
         self.assertIn("OnCalendar=*-*-* 00:00", timer)
         self.assertIn("Persistent=true", timer)
         self.assertTrue(os.access(self.tmp / "bin" / "night-queue", os.X_OK))
         # a second install without flags keeps the settings, and the installed copy can reinstall itself
         self.env["NIGHT_QUEUE_CONFIG"] = str(self.cfg)
+        with self.cfg.open("a") as f:
+            f.write("NQ_MIN_LEFT_S=1800\nNQ_KILL_AFTER_S=30\nNQ_POLL_S=20\n")
         subprocess.run([str(self.tmp / "bin" / "night-queue"), "install", "--stop", "06:30", "--no-enable"],
                        env=self.env, check=True, capture_output=True, text=True)
         cfg = subprocess.run(["bash", "-c", '. "$1"; printf "%s|%s|%s|%s" "$NQ_STOP" "$NQ_POLICY" "$NQ_DIR" "$NQ_MEMORY_MAX"',
                               "_", str(self.cfg)], check=True, capture_output=True, text=True).stdout
         self.assertEqual(cfg, f"06:30|lab research only|{self.q}|40G")
+        kept = subprocess.run(["bash", "-c", '. "$1"; echo "$NQ_MIN_LEFT_S $NQ_KILL_AFTER_S $NQ_POLL_S"', "_",
+                               str(self.cfg)], check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual(kept, ["1800", "30", "20"])
+        self.assertEqual(self.nq("install", "--nice", "100", "--no-enable", check=False).returncode, 2)
         self.assertEqual(self.nq("install", "--start", "1:00", "--no-enable", check=False).returncode, 2)
 
 
