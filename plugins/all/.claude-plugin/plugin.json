@@ -1,7 +1,7 @@
 {
   "name": "all",
-  "version": "1.0.0",
-  "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat and synced-episode-viewer. Each one stays its own plugin.",
+  "version": "1.1.0",
+  "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat, night-queue and synced-episode-viewer. Each one stays its own plugin.",
   "author": {
     "name": "Cole Wendrowski"
   },
@@ -15,6 +15,7 @@
   "dependencies": [
     "fresh-eyes-review",
     "heartbeat",
+    "night-queue",
     "synced-episode-viewer"
   ]
 }
