@@ -63,7 +63,8 @@ night-queue wait 30_job        # start this in the background, right away
     still queued (it stays queued for the next night), and 4 if there is no such job.
 - A job's rc, as `wait` explains it: 0 ok; 124 or 137 marked "at the window's end" when the deadline stopped it
   (137: it ignored TERM); 137 before the deadline usually means the memory cap or the kernel's OOM killer; other
-  values above 128 are signals; `lost` means its runner died (a reboot). A lost job is recorded, not rerun.
+  values above 128 are signals; `lost` means its runner died (a reboot, or the runner was killed). A lost job is
+  recorded, not rerun; if its processes are still alive, the next runner stops them before starting anything.
 - Every run keeps its own log, `logs/<job>.<date>_<time>.log`, so running the same job again doesn't overwrite the
   last one.
 - Only a live session can be woken. If yours may stop overnight, write what you queued and where its log will be
@@ -82,14 +83,16 @@ chooses the window and the policy.
   - writes the settings to `~/.config/night-queue/config`;
   - writes and enables `night-queue.timer`, which fires at the start time, and again two minutes after the user's
     service manager starts (after a reboot), so a reboot inside the window resumes the night (a job that was
-    running is recorded lost, not rerun);
+    running is recorded lost, not rerun). Enabling it also starts the runner once right away, which does nothing
+    outside the window;
   - writes `night-queue.service`, with the memory cap and nice 10.
 - Run `install` again with any flag to change that setting; the others are kept, including hand edits to the
   config's `NQ_POLL_S`, `NQ_MIN_LEFT_S` (no job starts with less than this left, 600 s) and `NQ_KILL_AFTER_S` (TERM
   to KILL, 120 s). Run it again after this plugin updates, to install the new version. It records the PATH of the
   shell you run it from, so run it from a shell whose PATH jobs should get.
 - It needs Linux with a systemd user session and lingering on (otherwise the timer stops when the user logs out;
-  `install` warns you). It also needs bash 4+, GNU `date`, `find` and `awk`, `flock` and `timeout`.
+  `install` warns you). It also needs bash 4.4+, GNU (or uutils) `date`, `find`, `awk` and `cmp`, `flock` and
+  `timeout`.
 - `night-queue uninstall` removes the timer and the service. It keeps the settings, the command and the queue.
 
 ## Commands

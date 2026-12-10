@@ -2,12 +2,14 @@
 
 They run the real script against a throwaway HOME and config, with windows a few seconds long around the current
 time, so the runner's order, polling, deadline, lock, recovery and the waiter are exercised end to end. Linux only
-(GNU date, flock, timeout); standard library only. About a minute in all.
+(GNU date, flock, timeout); standard library only. About three minutes in all.
 """
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -261,7 +263,7 @@ class NightQueue(unittest.TestCase):
         self.assertEqual(len(list((self.q / "logs").glob("50_retry.*.log"))), 2)
         self.assertEqual(len(list((self.q / "done").glob("50_retry.*.rc1.sh"))), 2)
 
-    def test_an_entry_that_cannot_be_moved_does_not_stall_the_queue(self) -> None:
+    def test_an_odd_file_name_runs_and_does_not_stall_the_queue(self) -> None:
         self.open_for(8)
         (self.q / "queue").mkdir(parents=True)
         (self.q / "queue" / "10_a\nb.sh").write_text("echo odd\n")
@@ -269,8 +271,22 @@ class NightQueue(unittest.TestCase):
         t0 = time.monotonic()
         self.run_window()
         self.assertLess(time.monotonic() - t0, 15)
+        self.assertIn("end 10_a\nb rc 0", self.log())
         self.assertIn(f"end {good} rc 0", self.log())
-        self.assertIn("skipping it tonight", self.log())
+
+    def test_an_entry_that_cannot_be_moved_is_skipped_without_spinning(self) -> None:
+        self.open_for(6)
+        name = self.add("stuck", "echo never\n")
+        (self.q / "running").chmod(0o555)
+        try:
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            self.run_window()
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        finally:
+            (self.q / "running").chmod(0o755)
+        cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+        self.assertEqual(self.log().count(f"could not move {name}.sh into running/; skipping it tonight"), 1)
+        self.assertLess(cpu, 3.0, "the runner spun on an entry it could not move")
 
     def test_a_hung_nvidia_smi_does_not_hold_up_the_job(self) -> None:
         fake = self.tmp / "fakebin"
@@ -308,6 +324,123 @@ class NightQueue(unittest.TestCase):
         self.assertNotIn("running: 50_train", status)
         self.assertIn("end 50_train rc lost", self.log())
         self.add("train", "echo again\n")
+
+    # -- round 2 ---------------------------------------------------------------------------------------------------
+    def test_cancelling_a_job_that_ran_before_tells_its_waiter_it_was_removed(self) -> None:
+        self.open_for(4)
+        job = self.job("train", "exit 1\n")
+        self.nq("add", str(job), "--owner", "t", "--purpose", "p")
+        self.run_window()
+        self.assertIn("end 50_train rc 1", self.log())
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=1)), hms(now + dt.timedelta(hours=2)))
+        self.nq("add", str(job), "--owner", "t", "--purpose", "p, fixed")
+        waiter = self.start("wait", "50_train")
+        time.sleep(1.5)
+        (self.q / "queue" / "50_train.sh").unlink()
+        out, err = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 4, out + err)
+        self.assertIn("left the queue without running", err)
+
+    def test_a_killed_runners_job_is_stopped_before_the_next_job(self) -> None:
+        self.open_for(25)
+        pidfile = self.tmp / "a.pid"
+        self.add("a", f"echo $$ > {pidfile}\nsleep 300\n", "--priority", "10")
+        runner = self.start("run")
+        for _ in range(50):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.2)
+        runner.send_signal(signal.SIGKILL)
+        runner.wait(timeout=10)
+        job_pid = int(pidfile.read_text())
+        os.kill(job_pid, 0)                               # the job outlived its runner
+        self.nq("status")
+        self.assertNotIn("end 10_a rc lost", self.log())  # status leaves a live job alone
+        later = self.add("b", f'kill -0 {job_pid} 2>/dev/null && echo a-ALIVE || echo a-gone\n', "--priority", "20")
+        self.start("run")
+        self.assertIn("ended rc 0", self.nq("wait", later, timeout=40).stdout)
+        self.assertIn("stopping 10_a: still running, but its runner died", self.log())
+        self.assertIn("a-gone", next((self.q / "logs").glob(f"{later}.*.log")).read_text())
+
+    def test_a_runner_stopped_by_a_signal_stops_its_job(self) -> None:
+        self.open_for(25)
+        pidfile = self.tmp / "a.pid"
+        self.add("a", f"echo $$ > {pidfile}\nsleep 300\n")
+        runner = self.start("run")
+        for _ in range(50):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.2)
+        runner.send_signal(signal.SIGTERM)
+        runner.wait(timeout=10)
+        time.sleep(0.5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)
+        self.assertIn("runner stopped by a signal while 50_a ran", self.log())
+
+    def test_the_overrun_after_the_deadline_stays_within_the_grace(self) -> None:
+        stop = dt.datetime.now() + dt.timedelta(seconds=5)
+        self.window(hms(stop - dt.timedelta(seconds=65)), hms(stop), kill_after=4)
+        self.add("slow", "( trap '' TERM; exec sleep 300 ) &\ntrap 'sleep 2.5; exit 0' TERM\nsleep 300 & wait\n")
+        self.run_window()
+        overrun = time.time() - stop.replace(microsecond=0).timestamp()
+        self.assertLess(overrun, 5.5, f"ran {overrun:.1f}s past the stop with a 4s grace")
+
+    def test_the_window_end_mark_survives_a_lost_log_line(self) -> None:
+        self.open_for(4, kill_after=1)
+        name = self.add("long", "sleep 300\n")
+        self.run_window()
+        (self.q / "runner.log").write_text("")
+        self.assertIn(f"{name} ended rc 124 (stopped at the window's end)", self.nq("wait", name).stdout)
+
+    def test_add_refuses_crlf_binaries_and_checks_env_s_shebangs(self) -> None:
+        self.open_for(3)
+        crlf = self.tmp / "crlf.sh"
+        crlf.write_bytes(b"#!/bin/bash\r\necho hi\r\n")
+        r = self.nq("add", str(crlf), "--owner", "t", "--purpose", "p", check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("CRLF", r.stderr)
+        binary = self.tmp / "bin.sh"
+        binary.write_bytes(b"\x7fELF\x00\x01\x02")
+        r = self.nq("add", str(binary), "--owner", "t", "--purpose", "p", check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("null byte", r.stderr)
+        broken = self.job("envs", "#!/usr/bin/env -S bash -e\nif then fi (\n")
+        self.assertEqual(self.nq("add", str(broken), "--owner", "t", "--purpose", "p", check=False).returncode, 2)
+
+    def test_add_does_not_link_into_a_directory_of_the_jobs_name(self) -> None:
+        self.open_for(3)
+        (self.q / "queue" / "50_x.sh").mkdir(parents=True)
+        r = self.nq("add", str(self.job("x", "true\n")), "--owner", "t", "--purpose", "p", check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(list((self.q / "queue" / "50_x.sh").iterdir()), [])
+
+    def test_a_job_does_not_get_the_runners_lock(self) -> None:
+        self.open_for(6)
+        name = self.add("fds", "[ -e /proc/self/fd/9 ] && echo has-fd-9 || echo no-fd-9\n")
+        self.run_window()
+        self.assertIn("no-fd-9", next((self.q / "logs").glob(f"{name}.*.log")).read_text())
+
+    def test_a_runner_waits_out_a_brief_lock(self) -> None:
+        self.open_for(8)
+        (self.q).mkdir(parents=True, exist_ok=True)
+        with open(self.q / ".lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            runner = self.start("run")
+            time.sleep(2)
+            fcntl.flock(f, fcntl.LOCK_UN)
+        runner.wait(timeout=30)
+        self.assertIn("runner up", self.log())
+        self.assertNotIn("another runner holds the lock", self.log())
+
+    def test_add_clears_a_lost_job_of_the_same_name(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=2)), hms(now + dt.timedelta(hours=3)))
+        (self.q / "running").mkdir(parents=True)
+        (self.q / "running" / "50_train.sh").write_text("# owner: x\necho never\n")
+        self.add("train", "echo again\n")
+        self.assertIn("end 50_train rc lost", self.log())
 
     # -- the waiter, again -----------------------------------------------------------------------------------------
     def test_another_jobs_purpose_text_does_not_end_a_waiter(self) -> None:
