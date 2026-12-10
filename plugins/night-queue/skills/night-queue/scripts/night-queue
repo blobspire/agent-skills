@@ -6,6 +6,7 @@
 #
 #   night-queue add <script> --owner WHO --purpose TEXT [--name NAME] [--priority NN] [--needs TEXT]
 #   night-queue wait <job>                block until the job ends, then print its rc and the end of its log
+#   night-queue cancel <job>              drop a queued job, or stop a running one
 #   night-queue status                    the window, the policy, the timer, what is running and queued
 #   night-queue window [--at [YYYY-MM-DD] HH:MM[:SS]]   is that time inside the window, and when do jobs stop
 #   night-queue where                     the queue directory
@@ -115,6 +116,29 @@ jobname() {
 when() { date -d "@$1" '+%a %F %H:%M:%S'; }
 oneline() { local s=${1//$'\r'/ }; echo "${s//$'\n'/; }"; }
 
+# proc_start <pid>: the process's start time in clock ticks since boot (field 22 of /proc/<pid>/stat)
+proc_start() {
+  local s
+  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  s=${s##*) }
+  # shellcheck disable=SC2086
+  set -- $s
+  echo "${20}"
+}
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown; }
+# group_of <pid file>: the job's process group, if the file names a live group leader that is still the process the
+# runner started (same boot, same start time); empty otherwise. Only this ever aims a signal at a recorded group.
+group_of() {
+  local pid="" start="" boot="" now
+  read -r pid start boot < "$1" 2>/dev/null || true
+  [[ $pid =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] && [[ $start =~ ^[0-9]+$ ]] || return 0
+  [ "$boot" != unknown ] && [ "$boot" = "$(boot_id)" ] || return 0
+  now=$(proc_start "$pid") || return 0
+  [ "$now" = "$start" ] || return 0
+  kill -0 -- "-$pid" 2>/dev/null || return 0
+  echo "$pid"
+}
+
 # stop_group <pgid> <grace s>: TERM a process group, then KILL what is left after the grace
 stop_group() {
   local i
@@ -129,22 +153,25 @@ stop_group() {
 # (the runner itself was killed), `runner` mode stops them first, so the next job runs alone; `idle` mode (status,
 # add) leaves such a job for the next runner.
 recover_lost() {
-  local mode=$1 f b pid lost
+  local mode=$1 f b pid
   for f in "$Q"/running/*.sh; do
     [ -e "$f" ] || continue
     b=$(basename "$f" .sh)
-    pid=$(cat -- "$Q/running/$b.pid" 2>/dev/null || true)
-    if [[ $pid =~ ^[0-9]+$ ]] && kill -0 -- "-$pid" 2>/dev/null; then
+    pid=$(group_of "$Q/running/$b.pid")
+    if [ -n "$pid" ]; then
       [ "$mode" = runner ] || continue
-      log "stopping $b: still running, but its runner died"
+      log "stopping $(oneline "$b"): still running, but its runner died"
       stop_group "$pid" "$NQ_KILL_AFTER_S"
     fi
-    lost="$Q/done/$b.$(stamp).lost.sh"
-    mv "$f" "$lost"
-    touch -- "$lost"
-    rm -f -- "$Q/running/$b.pid"
-    log "end $b rc lost (its runner died while it ran)"
+    mark_lost "$b"
   done
+}
+mark_lost() {
+  local lost
+  lost="$Q/done/$1.$(stamp).lost.sh"
+  if mv -- "$Q/running/$1.sh" "$lost" 2>/dev/null; then touch -- "$lost"; fi
+  rm -f -- "$Q/running/$1.pid" "$Q/running/$1.cancel"
+  log "end $(oneline "$1") rc lost (its runner died while it ran)"
 }
 recover_if_idle() {
   ensure_dirs
@@ -155,7 +182,7 @@ recover_if_idle() {
 
 # run_job <name> <seconds left> <log file> <end>: run one job under the deadline, then stop whatever it left behind
 # in its process group, so the next job runs alone. Sets JOB_RC.
-CUR_PID="" CUR_JOB=""
+CUR_PID="" CUR_JOB="" SLEEP_PID=""
 run_job() {
   local b=$1 left=$2 logf=$3 end=$4 f="$Q/running/$1.sh" pid grace
   local -a cmd
@@ -164,7 +191,7 @@ run_job() {
     > "$logf" 2>&1 < /dev/null 9>&- &
   pid=$!
   CUR_PID=$pid CUR_JOB=$b
-  echo "$pid" > "$Q/running/$b.pid"
+  echo "$pid $(proc_start "$pid" || echo 0) $(boot_id)" > "$Q/running/$b.pid"
   JOB_RC=0
   wait "$pid" || JOB_RC=$?
   # timeout leads its own process group (its PID): anything still in it was left behind by the job. At the window's
@@ -173,7 +200,7 @@ run_job() {
     grace=$NQ_KILL_AFTER_S
     if [ "$(date +%s)" -ge $(( end - 1 )) ]; then grace=$(( end + NQ_KILL_AFTER_S - $(date +%s) )); [ "$grace" -ge 0 ] || grace=0; fi
     stop_group "$pid" "$grace"
-    log "stopped what $b left running in the background"
+    log "stopped what $(oneline "$b") left running in the background"
   fi
   rm -f -- "$Q/running/$b.pid"
   CUR_PID="" CUR_JOB=""
@@ -181,9 +208,13 @@ run_job() {
 # A runner stopped by a signal (Ctrl-C on a hand-started one; under systemd the service stop does the same) stops
 # its job's processes too, so nothing it started outlives it.
 on_runner_signal() {
+  if [ -n "$SLEEP_PID" ]; then kill "$SLEEP_PID" 2>/dev/null || true; fi
   if [ -n "$CUR_PID" ]; then
-    log "runner stopped by a signal while $CUR_JOB ran; stopping it"
+    log "runner stopped by a signal while $(oneline "$CUR_JOB") ran; stopping it"
     stop_group "$CUR_PID" "$NQ_KILL_AFTER_S"
+    mark_lost "$CUR_JOB"
+  else
+    log "runner stopped by a signal"
   fi
   exit 143
 }
@@ -218,7 +249,9 @@ cmd_run() {
     for j in "${jobs[@]}"; do if [ -z "${skip[$j]:-}" ]; then pick=$j; break; fi; done
     if [ -z "$pick" ]; then
       if [ "$idle" = 0 ]; then log "queue empty; looking again every ${NQ_POLL_S}s until $(when $(( end - NQ_MIN_LEFT_S )))"; idle=1; fi
-      sleep "$NQ_POLL_S"
+      sleep "$NQ_POLL_S" & SLEEP_PID=$!
+      wait "$SLEEP_PID" || true   # a signal to the runner interrupts this wait at once
+      SLEEP_PID=""
       continue
     fi
     idle=0
@@ -238,14 +271,22 @@ cmd_run() {
     if command -v nvidia-smi >/dev/null 2>&1; then
       gpu="; GPU memory used, total: $(timeout 10 nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
     fi
-    log "start $b (owner: ${owner:-?}; purpose: ${purpose:-?}; ${left}s left$gpu)"
+    log "start $(oneline "$b") (owner: ${owner:-?}; purpose: ${purpose:-?}; ${left}s left$gpu)"
     s=$(stamp)
     run_job "$b" "$left" "$Q/logs/$b.$s.log" "$end"
     mark=""
-    if { [ "$JOB_RC" = 124 ] || [ "$JOB_RC" = 137 ]; } && [ "$(date +%s)" -ge $(( end - 1 )) ]; then mark="at-window-end"; fi
-    mv "$Q/running/$b.sh" "$Q/done/$b.$s.rc$JOB_RC${mark:+-$mark}.sh"
-    touch -- "$Q/done/$b.$s.rc$JOB_RC${mark:+-$mark}.sh"
-    log "end $b rc $JOB_RC${mark:+ $mark}"
+    if [ -e "$Q/running/$b.cancel" ]; then
+      mark="cancelled"
+    elif { [ "$JOB_RC" = 124 ] || [ "$JOB_RC" = 137 ]; } && [ "$(date +%s)" -ge $(( end - 1 )) ]; then
+      mark="at-window-end"
+    fi
+    rm -f -- "$Q/running/$b.cancel"
+    if mv -- "$Q/running/$b.sh" "$Q/done/$b.$s.rc$JOB_RC${mark:+-$mark}.sh" 2>/dev/null; then
+      touch -- "$Q/done/$b.$s.rc$JOB_RC${mark:+-$mark}.sh"
+    else
+      log "the file of $(oneline "$b") left running/ while it ran"
+    fi
+    log "end $(oneline "$b") rc $JOB_RC${mark:+ $mark}"
   done
 }
 
@@ -280,7 +321,7 @@ cmd_add() {
   if [ -s "$script" ] && ! tr -d '\000' < "$script" | cmp -s - "$script"; then die "add: $script is a binary file; queue a script that runs it"; fi
   local first shebang body_from
   first=$(head -n 1 -- "$script")
-  [[ $first != *$'\r' ]] || die "add: $script has Windows (CRLF) line endings; convert it first (dos2unix)"
+  if grep -q $'\r$' -- "$script"; then die "add: $script has Windows (CRLF) line endings; convert it first (dos2unix)"; fi
   if [[ $first == '#!'* ]]; then shebang=$first body_from=2; else shebang='#!/usr/bin/env bash' body_from=1; fi
   if [[ $shebang =~ ^#![[:space:]]*(/usr/bin/env[[:space:]]+(-S[[:space:]]+)?)?([^[:space:]]*/)?(ba)?sh([[:space:]]|$) ]]; then
     bash -n "$script" || die "add: $script has a syntax error; not queued"
@@ -325,6 +366,7 @@ rc_meaning() {
   case "$1 ${2:-}" in
     "0 "*) echo "ok" ;;
     "lost "*) echo "its runner died while it ran (a reboot or a stopped service)" ;;
+    *" cancelled") echo "cancelled (night-queue cancel)" ;;
     "124 at-window-end") echo "stopped at the window's end" ;;
     "137 at-window-end") echo "killed: it did not stop after TERM at the window's end" ;;
     "124 "*) echo "exit 124, before the window's end (a timeout inside the job?)" ;;
@@ -350,7 +392,7 @@ done_rc() {
   f=${f%.sh}; f=${f##*.}
   case $f in
     lost) echo lost ;;
-    rc*-at-window-end) f=${f#rc}; echo "${f%%-*} at-window-end" ;;
+    rc*-*) f=${f#rc}; echo "${f%%-*} ${f#*-}" ;;
     *) echo "${f#rc}" ;;
   esac
 }
@@ -388,6 +430,25 @@ cmd_wait() {
     fi
     sleep "${NIGHT_QUEUE_WAIT_POLL_S:-15}"
   done
+}
+
+cmd_cancel() {
+  [ $# -eq 1 ] || die "cancel: one job name"
+  local n pid
+  n=$(jobname "$1")
+  if [ -e "$Q/queue/$n.sh" ] && rm -- "$Q/queue/$n.sh" 2>/dev/null; then
+    log "cancel $n: removed from the queue"
+    echo "removed $n from the queue"
+    return 0
+  fi
+  # not queued (or the runner took it just now): stop it if it is running
+  [ -e "$Q/running/$n.sh" ] || die "cancel: $n is not queued or running"
+  pid=$(group_of "$Q/running/$n.pid")
+  [ -n "$pid" ] || die "cancel: $n is in running/ but its processes can't be verified ('night-queue status' records a lost job)"
+  : > "$Q/running/$n.cancel"
+  log "cancel $n: stopping it"
+  stop_group "$pid" "$NQ_KILL_AFTER_S"
+  echo "stopped $n; the runner logs its end"
 }
 
 cmd_window() {
@@ -520,7 +581,7 @@ cmd_uninstall() {
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; }
 
 case ${1:-help} in
-  add | wait | status | window | run | install | uninstall) sub=$1; shift; "cmd_$sub" "$@" ;;
+  add | wait | cancel | status | window | run | install | uninstall) sub=$1; shift; "cmd_$sub" "$@" ;;
   where) echo "$Q" ;;
   version | --version) echo "night-queue $VERSION" ;;
   help | -h | --help) usage ;;

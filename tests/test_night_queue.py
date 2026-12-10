@@ -51,9 +51,10 @@ class NightQueue(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- helpers ---------------------------------------------------------------------------------------------------
-    def window(self, start: str, stop: str, policy: str = "", min_left: int | str = 1, kill_after: int = 1) -> None:
+    def window(self, start: str, stop: str, policy: str = "", min_left: int | str = 1, kill_after: int = 1,
+               poll: int = 1) -> None:
         self.cfg.write_text(f"NQ_DIR='{self.q}'\nNQ_START={start}\nNQ_STOP={stop}\nNQ_POLICY='{policy}'\n"
-                            f"NQ_POLL_S=1\nNQ_MIN_LEFT_S={min_left}\nNQ_KILL_AFTER_S={kill_after}\n")
+                            f"NQ_POLL_S={poll}\nNQ_MIN_LEFT_S={min_left}\nNQ_KILL_AFTER_S={kill_after}\n")
 
     def open_for(self, seconds: int, **kw) -> None:
         """A window that opened a minute ago and stops `seconds` from now (crossing midnight is fine)."""
@@ -271,7 +272,8 @@ class NightQueue(unittest.TestCase):
         t0 = time.monotonic()
         self.run_window()
         self.assertLess(time.monotonic() - t0, 15)
-        self.assertIn("end 10_a\nb rc 0", self.log())
+        self.assertIn("end 10_a; b rc 0", self.log())     # the name can't start a line of its own in the log
+        self.assertNotIn("\nb rc 0", self.log())
         self.assertIn(f"end {good} rc 0", self.log())
 
     def test_an_entry_that_cannot_be_moved_is_skipped_without_spinning(self) -> None:
@@ -378,6 +380,9 @@ class NightQueue(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int(pidfile.read_text()), 0)
         self.assertIn("runner stopped by a signal while 50_a ran", self.log())
+        self.assertIn("end 50_a rc lost", self.log())
+        self.assertTrue(list((self.q / "done").glob("50_a.*.lost.sh")))
+        self.assertFalse((self.q / "running" / "50_a.pid").exists())
 
     def test_the_overrun_after_the_deadline_stays_within_the_grace(self) -> None:
         stop = dt.datetime.now() + dt.timedelta(seconds=5)
@@ -406,6 +411,9 @@ class NightQueue(unittest.TestCase):
         r = self.nq("add", str(binary), "--owner", "t", "--purpose", "p", check=False)
         self.assertEqual(r.returncode, 2)
         self.assertNotIn("null byte", r.stderr)
+        late_crlf = self.tmp / "late.sh"
+        late_crlf.write_bytes(b"#!/bin/bash\necho a\r\necho b\n")
+        self.assertEqual(self.nq("add", str(late_crlf), "--owner", "t", "--purpose", "p", check=False).returncode, 2)
         broken = self.job("envs", "#!/usr/bin/env -S bash -e\nif then fi (\n")
         self.assertEqual(self.nq("add", str(broken), "--owner", "t", "--purpose", "p", check=False).returncode, 2)
 
@@ -441,6 +449,73 @@ class NightQueue(unittest.TestCase):
         (self.q / "running" / "50_train.sh").write_text("# owner: x\necho never\n")
         self.add("train", "echo again\n")
         self.assertIn("end 50_train rc lost", self.log())
+
+    # -- round 3 ---------------------------------------------------------------------------------------------------
+    def test_a_stale_pid_file_never_aims_at_someone_elses_processes(self) -> None:
+        self.open_for(6)
+        other = subprocess.Popen(["setsid", "sleep", "120"])
+        self.procs.append(other)
+        time.sleep(0.3)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        start = Path(f"/proc/{other.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+        (self.q / "running").mkdir(parents=True)
+        for name, record in [("wrong_start", f"{other.pid} {int(start) + 7} {boot}"),
+                             ("wrong_boot", f"{other.pid} {start} 00000000-0000-0000-0000-000000000000")]:
+            (self.q / "running" / f"50_{name}.sh").write_text("# owner: x\necho never\n")
+            (self.q / "running" / f"50_{name}.pid").write_text(record + "\n")
+        self.run_window()
+        self.assertIsNone(other.poll(), "the runner signalled an unrelated process group")
+        self.assertNotIn("stopping", self.log())
+        self.assertIn("end 50_wrong_start rc lost", self.log())
+        self.assertIn("end 50_wrong_boot rc lost", self.log())
+
+    def test_removing_a_running_jobs_file_does_not_stop_the_runner(self) -> None:
+        self.open_for(10)
+        first = self.add("a", "sleep 2\n", "--priority", "10")
+        second = self.add("b", "echo b-ran\n", "--priority", "20")
+        runner = self.start("run")
+        for _ in range(50):
+            if (self.q / "running" / f"{first}.sh").exists():
+                break
+            time.sleep(0.1)
+        (self.q / "running" / f"{first}.sh").unlink()
+        runner.wait(timeout=30)
+        self.assertEqual(runner.returncode, 0)
+        self.assertIn(f"the file of {first} left running/ while it ran", self.log())
+        self.assertIn(f"end {second} rc 0", self.log())
+
+    def test_cancel_a_queued_and_a_running_job(self) -> None:
+        self.open_for(20)
+        running = self.add("long", "sleep 300\n", "--priority", "10")
+        queued = self.add("later", "echo never\n", "--priority", "20")
+        w_queued = self.start("wait", queued)
+        w_running = self.start("wait", running)
+        runner = self.start("run")
+        for _ in range(50):
+            if (self.q / "running" / f"{running}.pid").exists():
+                break
+            time.sleep(0.1)
+        self.assertIn(f"removed {queued}", self.nq("cancel", queued).stdout)
+        self.assertIn(f"stopped {running}", self.nq("cancel", running).stdout)
+        out, _ = w_running.communicate(timeout=30)
+        self.assertIn("cancelled (night-queue cancel)", out)
+        w_queued.communicate(timeout=30)
+        self.assertEqual(w_queued.returncode, 4)
+        self.assertEqual(self.nq("cancel", "50_nothing", check=False).returncode, 2)
+        runner.kill()
+
+    def test_an_idle_runner_stops_at_once_on_term(self) -> None:
+        self.open_for(60, poll=30)
+        runner = self.start("run")
+        for _ in range(50):
+            if "queue empty" in self.log():
+                break
+            time.sleep(0.1)
+        t0 = time.monotonic()
+        runner.send_signal(signal.SIGTERM)
+        runner.wait(timeout=40)
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertIn("runner stopped by a signal", self.log())
 
     # -- the waiter, again -----------------------------------------------------------------------------------------
     def test_another_jobs_purpose_text_does_not_end_a_waiter(self) -> None:

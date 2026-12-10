@@ -52,8 +52,9 @@ night-queue wait 30_job        # start this in the background, right away
   It names the job `<priority>_<name>`. The priority is two digits: 50 by default, and lower runs first; jobs with
   the same priority run in name order. `add` also prints the policy and when the job will run. `--owner` and
   `--purpose` are required and are logged.
-- To cancel a queued job, delete its file: `rm "$(night-queue where)/queue/<job>.sh"` (its waiter exits 4). To
-  replace it, cancel it and add the new version.
+- `night-queue cancel <job>` drops a queued job (its waiter exits 4) or stops a running one (its waiter reports
+  "cancelled"). To replace a job, cancel it and add the new version. Don't delete or signal the queue's files and
+  processes by hand.
 - Start `night-queue wait <job>` in the background as soon as you queue: in Claude Code, Bash with
   `run_in_background`; elsewhere, any background process your agent hears about when it exits. When it exits, you
   are woken with the job's rc and the last 25 lines of its log. Read them, fix what broke, and queue the next step.
@@ -61,7 +62,8 @@ night-queue wait 30_job        # start this in the background, right away
     runs that night.
   - `wait` exits 0 once the job has run, whatever the job's own rc. It exits 3 if the window ended with the job
     still queued (it stays queued for the next night), and 4 if there is no such job.
-- A job's rc, as `wait` explains it: 0 ok; 124 or 137 marked "at the window's end" when the deadline stopped it
+- A job's rc, as `wait` explains it: 0 ok; "cancelled" after `night-queue cancel`; 124 or 137 marked "at the
+  window's end" when the deadline stopped it
   (137: it ignored TERM); 137 before the deadline usually means the memory cap or the kernel's OOM killer; other
   values above 128 are signals; `lost` means its runner died (a reboot, or the runner was killed). A lost job is
   recorded, not rerun; if its processes are still alive, the next runner stops them before starting anything.
@@ -101,15 +103,17 @@ chooses the window and the policy.
 |---|---|
 | `add <script> --owner W --purpose P [--needs N] [--priority NN] [--name X]` | queue a job |
 | `wait <job>` | block until the job ends, then print its rc and the end of its log |
+| `cancel <job>` | drop a queued job, or stop a running one |
 | `status` | window, policy, timer, running and queued jobs, recent log |
 | `window [--at [YYYY-MM-DD] HH:MM]` | whether a time is inside the window, and when jobs stop |
 | `where` | the queue directory |
 | `run` | the runner (the timer starts it; inside the window you can start it with `systemctl --user start --no-block night-queue.service`) |
 | `install`, `uninstall`, `version` | setup |
 
-The queue directory holds `queue/`, `running/`, `done/<job>.<date>_<time>.rc<N>.sh`,
-`logs/<job>.<date>_<time>.log` and `runner.log`. `runner.log` has a line for every job queued, started and ended,
-with its owner, purpose and the GPU memory in use at its start.
+The queue directory holds `queue/`; `running/` (the job, plus `<job>.pid`, which identifies its processes);
+`done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end` or `-cancelled` after the rc when that applies, or
+`.lost.sh`); `logs/<job>.<date>_<time>.log`; and `runner.log`, with a line for every job queued, started, ended and
+cancelled, its owner, purpose and the GPU memory in use at its start.
 
 ## Limits
 - One job at a time. Small jobs aren't packed beside a big one.
