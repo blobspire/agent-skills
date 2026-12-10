@@ -1,0 +1,285 @@
+"""Tests for plugins/night-queue/skills/night-queue/scripts/night-queue.
+
+They run the real script against a throwaway HOME and config, with windows a few seconds long around the current
+time, so the runner's order, polling, deadline, lock, recovery and the waiter are exercised end to end. Linux only
+(GNU date, flock, timeout); standard library only. About a minute in all.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+NQ = REPO / "plugins" / "night-queue" / "skills" / "night-queue" / "scripts" / "night-queue"
+NEEDED = ("bash", "flock", "timeout", "date", "find", "awk")
+
+
+def hms(t: dt.datetime) -> str:
+    return t.strftime("%H:%M:%S")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in NEEDED),
+                     "needs Linux with bash, flock, timeout and GNU date")
+class NightQueue(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="nq-test-"))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.q = self.tmp / "q"
+        self.cfg = self.tmp / "config"
+        self.env = {**os.environ, "HOME": str(self.home), "NIGHT_QUEUE_CONFIG": str(self.cfg),
+                    "NIGHT_QUEUE_WAIT_POLL_S": "1", "NIGHT_QUEUE_SYSTEMD_DIR": str(self.tmp / "units"),
+                    "NIGHT_QUEUE_BIN_DIR": str(self.tmp / "bin")}
+        self.env.pop("NIGHT_QUEUE_OWNER", None)
+        self.procs: list[subprocess.Popen] = []
+
+    def tearDown(self) -> None:
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.communicate()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- helpers ---------------------------------------------------------------------------------------------------
+    def window(self, start: str, stop: str, policy: str = "", min_left: int = 1, kill_after: int = 1) -> None:
+        self.cfg.write_text(f"NQ_DIR='{self.q}'\nNQ_START={start}\nNQ_STOP={stop}\nNQ_POLICY='{policy}'\n"
+                            f"NQ_POLL_S=1\nNQ_MIN_LEFT_S={min_left}\nNQ_KILL_AFTER_S={kill_after}\n")
+
+    def open_for(self, seconds: int, **kw) -> None:
+        """A window that opened a minute ago and stops `seconds` from now (crossing midnight is fine)."""
+        now = dt.datetime.now()
+        self.window(hms(now - dt.timedelta(seconds=60)), hms(now + dt.timedelta(seconds=seconds)), **kw)
+
+    def nq(self, *args: str, check: bool = True, timeout: float = 60) -> subprocess.CompletedProcess:
+        r = subprocess.run([str(NQ), *args], env=self.env, capture_output=True, text=True, timeout=timeout)
+        if check and r.returncode != 0:
+            self.fail(f"night-queue {' '.join(args)} exited {r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+        return r
+
+    def start(self, *args: str) -> subprocess.Popen:
+        p = subprocess.Popen([str(NQ), *args], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+        self.procs.append(p)
+        return p
+
+    def job(self, name: str, body: str) -> Path:
+        path = self.tmp / f"{name}.sh"
+        path.write_text(body)
+        return path
+
+    def add(self, name: str, body: str, *extra: str) -> str:
+        r = self.nq("add", str(self.job(name, body)), "--owner", "tester", "--purpose", f"test {name}", *extra)
+        return r.stdout.splitlines()[0].split()[-1]
+
+    def log(self) -> str:
+        p = self.q / "runner.log"
+        return p.read_text() if p.exists() else ""
+
+    def run_window(self, timeout: float = 60) -> None:
+        self.nq("run", timeout=timeout)
+
+    # -- the window ------------------------------------------------------------------------------------------------
+    def test_window_arithmetic(self) -> None:
+        today = dt.date.today()
+        tomorrow = today + dt.timedelta(days=1)
+
+        def epoch(d: dt.date, t: str) -> int:
+            return int(dt.datetime.combine(d, dt.time.fromisoformat(t)).timestamp())
+
+        cases = [  # (start, stop, at, state, epoch)
+            ("00:00", "07:50", "00:00", "in", epoch(today, "07:50")),
+            ("00:00", "07:50", "07:49:59", "in", epoch(today, "07:50")),
+            ("00:00", "07:50", "07:50", "out", epoch(tomorrow, "00:00")),
+            ("00:00", "07:50", "23:59:59", "out", epoch(tomorrow, "00:00")),
+            ("22:00", "06:00", "23:00", "in", epoch(tomorrow, "06:00")),
+            ("22:00", "06:00", "05:00", "in", epoch(today, "06:00")),
+            ("22:00", "06:00", "06:00", "out", epoch(today, "22:00")),
+            ("22:00", "06:00", "12:00", "out", epoch(today, "22:00")),
+        ]
+        for start, stop, at, state, when in cases:
+            with self.subTest(window=f"{start}-{stop}", at=at):
+                self.window(start, stop)
+                out = self.nq("window", "--at", at).stdout.split()
+                self.assertEqual(out[:2], [state, str(when)])
+        self.window("01:00", "01:00")
+        self.assertNotEqual(self.nq("window", check=False).returncode, 0)
+        self.assertNotEqual(self.nq("status", check=False).returncode, 0)
+        self.assertEqual(self.nq("run", check=False).returncode, 2)
+        self.assertIn("cannot start: night-queue: the window's start and stop are the same time", self.log())
+        self.window("00:00", "7:50")
+        self.assertEqual(self.nq("run", check=False).returncode, 2)
+        self.assertIn("not a time of day", self.log())
+        self.window("00:00", "07:50")
+        self.assertEqual(self.nq("window", "--at", "24:00", check=False).returncode, 2)
+
+    def test_outside_the_window_the_runner_does_not_start(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=2)), hms(now + dt.timedelta(hours=3)))
+        r = self.nq("add", str(self.job("early", "echo should-not-run\n")), "--owner", "t", "--purpose", "p")
+        self.assertIn("it runs in the next window", r.stdout)
+        self.run_window(timeout=20)
+        self.assertIn("outside the window", self.log())
+        self.assertTrue((self.q / "queue" / "50_early.sh").exists())
+        self.assertIn("closed; opens", self.nq("status").stdout)
+
+    # -- running jobs ----------------------------------------------------------------------------------------------
+    def test_runs_in_priority_order_and_a_failure_does_not_stop_the_queue(self) -> None:
+        self.open_for(6)
+        b = self.add("second", 'echo "cwd=$PWD end=$NIGHT_END job=$NIGHT_QUEUE_JOB"\n', "--priority", "20")
+        a = self.add("first", "echo first; exit 3\n", "--priority", "10")
+        self.assertEqual((a, b), ("10_first", "20_second"))
+        self.run_window()
+        log = self.log()
+        self.assertLess(log.index(f"start {a}"), log.index(f"start {b}"))
+        self.assertIn(f"end {a} rc 3", log)
+        self.assertIn(f"end {b} rc 0", log)
+        self.assertIn("owner: tester; purpose: test first", log)
+        done = sorted(p.name for p in (self.q / "done").iterdir())
+        self.assertTrue(any(n.startswith(f"{a}.") and n.endswith(".rc3.sh") for n in done), done)
+        out = next((self.q / "logs").glob(f"{b}.*.log")).read_text()
+        self.assertIn(f"cwd={self.home}", out)
+        self.assertIn(f"job={b}", out)
+        self.assertRegex(out, r"end=\d{10}")
+        self.assertIn("window over; 0 job(s) wait", log)
+
+    def test_a_job_queued_while_the_runner_waits_runs_that_night(self) -> None:
+        self.open_for(9)
+        runner = self.start("run")
+        time.sleep(3)
+        self.assertIn("queue empty", self.log())
+        name = self.add("late", "echo late-job-ran\n")
+        runner.wait(timeout=30)
+        self.assertIn(f"end {name} rc 0", self.log())
+
+    def test_the_window_end_stops_a_job_and_its_children(self) -> None:
+        self.open_for(5, kill_after=1)
+        pidfile = self.tmp / "child.pid"
+        name = self.add("long", f"sleep 300 & echo $! > {pidfile}\nsleep 300\n")
+        t0 = time.monotonic()
+        self.run_window()
+        self.assertLess(time.monotonic() - t0, 20)
+        self.assertIn(f"end {name} rc 124", self.log())
+        child = int(pidfile.read_text())
+        time.sleep(0.5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_a_job_that_ignores_term_is_killed(self) -> None:
+        self.open_for(5, kill_after=1)
+        name = self.add("stubborn", "trap '' TERM\nwhile :; do sleep 0.2; done\n")
+        self.run_window()
+        self.assertIn(f"end {name} rc 137", self.log())
+
+    def test_a_second_runner_exits_at_once(self) -> None:
+        self.open_for(6)
+        first = self.start("run")
+        time.sleep(1.5)
+        t0 = time.monotonic()
+        self.nq("run", timeout=10)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIn("another runner holds the lock", self.log())
+        first.wait(timeout=30)
+
+    def test_a_job_left_running_by_a_dead_runner_is_recorded_as_lost(self) -> None:
+        self.open_for(3)
+        (self.q / "running").mkdir(parents=True)
+        (self.q / "running" / "50_orphan.sh").write_text("# owner: x\necho never\n")
+        self.run_window()
+        self.assertIn("end 50_orphan rc lost", self.log())
+        self.assertTrue(list((self.q / "done").glob("50_orphan.*.lost.sh")))
+        r = self.nq("wait", "50_orphan")
+        self.assertIn("rc lost", r.stdout)
+
+    # -- the waiter ------------------------------------------------------------------------------------------------
+    def test_the_waiter_wakes_when_its_job_ends(self) -> None:
+        self.open_for(8)
+        name = self.add("fails", "echo some-output\nexit 5\n")
+        waiter = self.start("wait", name)
+        time.sleep(1)
+        self.assertIsNone(waiter.poll())
+        self.run_window()
+        out, _ = waiter.communicate(timeout=20)
+        self.assertEqual(waiter.returncode, 0)
+        self.assertIn(f"{name} ended rc 5 (failed)", out)
+        self.assertIn("some-output", out)
+        again = self.nq("wait", name)
+        self.assertIn("ended rc 5", again.stdout)
+
+    def test_the_waiter_says_when_its_job_did_not_run_tonight(self) -> None:
+        self.open_for(5, kill_after=1)
+        self.add("hog", "sleep 300\n", "--priority", "10")
+        name = self.add("behind", "echo never\n", "--priority", "20")
+        waiter = self.start("wait", name)
+        self.run_window()
+        out, _ = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 3, out)
+        self.assertIn("stays queued", out)
+        self.assertTrue((self.q / "queue" / f"{name}.sh").exists())
+
+    def test_waiting_on_an_unknown_job(self) -> None:
+        self.open_for(3)
+        self.assertEqual(self.nq("wait", "50_nothing", check=False).returncode, 4)
+        self.assertEqual(self.nq("wait", "bad name", check=False).returncode, 2)
+
+    # -- adding ----------------------------------------------------------------------------------------------------
+    def test_add_checks_its_input_and_shows_the_policy(self) -> None:
+        self.open_for(3, policy="lab research only")
+        ok = self.job("ok", "echo ok\n")
+        missing_purpose = self.nq("add", str(ok), "--owner", "me", check=False)
+        self.assertEqual(missing_purpose.returncode, 2)
+        self.assertIn("lab research only", missing_purpose.stderr)
+        self.assertEqual(self.nq("add", str(ok), "--purpose", "p", check=False).returncode, 2)
+        broken = self.job("broken", "if then fi (\n")
+        self.assertEqual(self.nq("add", str(broken), "--owner", "me", "--purpose", "p", check=False).returncode, 2)
+        self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "p", "--priority", "5",
+                                 check=False).returncode, 2)
+        self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "p", "--name", "a.b",
+                                 check=False).returncode, 2)
+        self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "two\nlines",
+                                 check=False).returncode, 2)
+        first = self.nq("add", str(ok), "--owner", "me", "--purpose", "p", "--needs", "cpu, 1 min")
+        self.assertIn("queued 50_ok", first.stdout)
+        self.assertIn("policy: lab research only", first.stdout)
+        self.assertIn("night-queue wait 50_ok", first.stdout)
+        self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "p", check=False).returncode, 2)
+        text = (self.q / "queue" / "50_ok.sh").read_text()
+        self.assertIn("# owner: me\n# purpose: p\n# needs: cpu, 1 min\n", text)
+        self.assertTrue(text.endswith("echo ok\n"))
+        status = self.nq("status").stdout
+        self.assertIn("queued:  50_ok (owner: me; purpose: p)", status)
+        self.assertIn("policy:  lab research only", status)
+
+    # -- install ---------------------------------------------------------------------------------------------------
+    def test_install_writes_settings_units_and_the_command(self) -> None:
+        r = self.nq("install", "--start", "00:00", "--stop", "07:50", "--dir", str(self.q), "--policy",
+                    "lab research only", "--memory-max", "40G", "--no-enable")
+        self.assertIn("not enabled", r.stdout)
+        service = (self.tmp / "units" / "night-queue.service").read_text()
+        timer = (self.tmp / "units" / "night-queue.timer").read_text()
+        self.assertIn(f'ExecStart="{self.tmp}/bin/night-queue" run', service)
+        self.assertIn("MemoryMax=40G", service)
+        self.assertIn(f"TimeoutStartSec={7 * 3600 + 50 * 60 + 900}s", service)
+        self.assertIn("OnCalendar=*-*-* 00:00", timer)
+        self.assertIn("Persistent=true", timer)
+        self.assertTrue(os.access(self.tmp / "bin" / "night-queue", os.X_OK))
+        # a second install without flags keeps the settings, and the installed copy can reinstall itself
+        self.env["NIGHT_QUEUE_CONFIG"] = str(self.cfg)
+        subprocess.run([str(self.tmp / "bin" / "night-queue"), "install", "--stop", "06:30", "--no-enable"],
+                       env=self.env, check=True, capture_output=True, text=True)
+        cfg = subprocess.run(["bash", "-c", '. "$1"; printf "%s|%s|%s|%s" "$NQ_STOP" "$NQ_POLICY" "$NQ_DIR" "$NQ_MEMORY_MAX"',
+                              "_", str(self.cfg)], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(cfg, f"06:30|lab research only|{self.q}|40G")
+        self.assertEqual(self.nq("install", "--start", "1:00", "--no-enable", check=False).returncode, 2)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    unittest.main()

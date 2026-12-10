@@ -3,12 +3,12 @@
   "owner": {
     "name": "Cole Wendrowski"
   },
-  "description": "Agent skills that held up in daily use: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, and a synced episode viewer.",
+  "description": "Agent skills that held up in daily use: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, a shared overnight job queue, and a synced episode viewer.",
   "plugins": [
     {
       "name": "all",
       "source": "./plugins/all",
-      "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat and synced-episode-viewer. Each one stays its own plugin."
+      "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat, night-queue and synced-episode-viewer. Each one stays its own plugin."
     },
     {
       "name": "fresh-eyes-review",
@@ -19,6 +19,11 @@
       "name": "heartbeat",
       "source": "./plugins/heartbeat",
       "description": "Keep an unattended agent session working for hours or days: an hourly wake-up inside the prompt cache that reads a state file, revives dead jobs, lands finished work and starts the next step."
+    },
+    {
+      "name": "night-queue",
+      "source": "./plugins/night-queue",
+      "description": "One shared off-hours job queue for the agents on a machine: jobs run one at a time in a nightly window, each stops when the window ends, and the agent that queued a job is woken when it finishes, so it can queue a follow-up the same night."
     },
     {
       "name": "synced-episode-viewer",

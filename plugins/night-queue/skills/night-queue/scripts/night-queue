@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# night-queue: one shared off-hours job queue for the agents on a machine. Jobs run one at a time inside a nightly
+# window, each is stopped when the window ends, and the agent that queued a job can be woken when it ends.
+# Part of https://github.com/blobspire/agent-skills (MIT). Needs Linux with a systemd user session, bash 4+, GNU
+# date, find and awk, flock and timeout.
+#
+#   night-queue add <script> --owner WHO --purpose TEXT [--name NAME] [--priority NN] [--needs TEXT]
+#   night-queue wait <job>                block until the job ends, then print its rc and the end of its log
+#   night-queue status                    the window, the policy, the timer, what is running and queued
+#   night-queue window [--at HH:MM[:SS]]  is that time (default now) inside the window, and when do jobs stop
+#   night-queue where                     the queue directory
+#   night-queue run                       the runner (the timer starts it at the window's start)
+#   night-queue install [--start HH:MM] [--stop HH:MM] [--dir DIR] [--policy TEXT] [--memory-max SIZE]
+#                       [--nice N] [--no-enable]
+#   night-queue uninstall
+#   night-queue version
+set -euo pipefail
+VERSION=1.0.0
+PROG=night-queue
+UNIT=night-queue
+CONFIG="${NIGHT_QUEUE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/night-queue/config}"
+SYSTEMD_DIR="${NIGHT_QUEUE_SYSTEMD_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
+BIN_DIR="${NIGHT_QUEUE_BIN_DIR:-$HOME/.local/bin}"
+NAME_RE='^[A-Za-z0-9_-]+$'
+
+# Settings. `install` writes them to $CONFIG; these are the defaults.
+NQ_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/night-queue"
+NQ_START=00:00       # the window opens: the timer starts the runner and jobs may start
+NQ_STOP=07:50        # a running job gets TERM, then KILL after NQ_KILL_AFTER_S; nothing starts after it
+NQ_POLICY=""         # one line shown to every agent that queues a job: what this machine's nights are for
+NQ_MEMORY_MAX=""     # systemd MemoryMax for the runner and its jobs (empty: no cap)
+NQ_NICE=10
+NQ_POLL_S=60         # an empty queue is looked at again this often
+NQ_MIN_LEFT_S=600    # no job starts with less than this left before NQ_STOP
+NQ_KILL_AFTER_S=120
+if [ -f "$CONFIG" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG"
+fi
+Q=$NQ_DIR
+
+die() { echo "$PROG: $*" >&2; exit 2; }
+log() { mkdir -p "$Q"; echo "$(date -Is) $*" >> "$Q/runner.log"; }
+
+# Seconds since midnight of HH:MM or HH:MM:SS.
+tod() {
+  [[ $1 =~ ^([01][0-9]|2[0-3]):([0-5][0-9])(:([0-5][0-9]))?$ ]] || die "not a time of day (HH:MM or HH:MM:SS): '$1'"
+  echo $(( 10#${BASH_REMATCH[1]} * 3600 + 10#${BASH_REMATCH[2]} * 60 + 10#${BASH_REMATCH[4]:-0} ))
+}
+
+# window <epoch>: "in <epoch when jobs stop>" if that moment is inside the window, else "out <epoch it opens next>".
+# A window may cross midnight (start 22:00, stop 06:00).
+window() {
+  local now=$1 day next_day sod start stop inside=0
+  day=$(date -d "@$now" +%F)
+  next_day=$(date -d "$day + 1 day" +%F)
+  sod=$(tod "$(date -d "@$now" +%T)")
+  start=$(tod "$NQ_START")
+  stop=$(tod "$NQ_STOP")
+  [ "$start" -ne "$stop" ] || die "the window's start and stop are the same time ($NQ_START)"
+  if [ "$start" -lt "$stop" ]; then
+    if [ "$sod" -ge "$start" ] && [ "$sod" -lt "$stop" ]; then inside=1; fi
+  elif [ "$sod" -ge "$start" ] || [ "$sod" -lt "$stop" ]; then
+    inside=1
+  fi
+  if [ "$inside" = 1 ]; then
+    if [ "$sod" -lt "$stop" ]; then echo "in $(date -d "$day $NQ_STOP" +%s)"
+    else echo "in $(date -d "$next_day $NQ_STOP" +%s)"; fi
+  elif [ "$sod" -lt "$start" ]; then
+    echo "out $(date -d "$day $NQ_START" +%s)"
+  else
+    echo "out $(date -d "$next_day $NQ_START" +%s)"
+  fi
+}
+
+ensure_dirs() { mkdir -p "$Q/queue" "$Q/running" "$Q/done" "$Q/logs"; }
+queued() { find "$Q/queue" -maxdepth 1 -type f -name '*.sh' ! -name '.*' -printf '%f\n' 2>/dev/null | LC_ALL=C sort; }
+header() { awk -v k="# $1:" 'index($0, k) == 1 { s = substr($0, length(k) + 1); sub(/^[ \t]+/, "", s); print s; exit }' "$2" 2>/dev/null || true; }
+runner_up() { [ -e "$Q/.lock" ] && ! flock -n "$Q/.lock" true; }
+jobname() {
+  local n
+  n=$(basename -- "$1"); n=${n%.sh}
+  [[ $n =~ $NAME_RE ]] || die "job names use letters, digits, - and _ only: '$n'"
+  echo "$n"
+}
+when() { date -d "@$1" '+%a %F %H:%M:%S'; }
+
+cmd_run() {
+  [ $# -eq 0 ] || die "run takes no arguments"
+  ensure_dirs
+  exec 9>"$Q/.lock"
+  if ! flock -n 9; then log "another runner holds the lock; this one exits"; return 0; fi
+  local w state end f b
+  if ! w=$(window "$(date +%s)" 2>&1); then log "cannot start: $w (settings: $CONFIG)"; echo "$w" >&2; exit 2; fi
+  read -r state end <<<"$w"
+  if [ "$state" != in ]; then log "outside the window ($NQ_START-$NQ_STOP); not starting"; return 0; fi
+  export NIGHT_END=$end NIGHT_QUEUE_DIR=$Q
+  # A job left in running/ belonged to a runner that died (a reboot, a stopped service): record it, don't rerun it.
+  for f in "$Q"/running/*.sh; do
+    [ -e "$f" ] || continue
+    b=$(basename "$f" .sh)
+    mv "$f" "$Q/done/$b.$(date +%F).lost.sh"
+    log "end $b rc lost (its runner died while it ran)"
+  done
+  log "runner up (night-queue $VERSION); jobs stop at $(when "$end")"
+  local idle=0 left d owner purpose gpu rc jobs
+  while :; do
+    left=$(( end - $(date +%s) ))
+    if [ "$left" -le "$NQ_MIN_LEFT_S" ]; then
+      mapfile -t jobs < <(queued)
+      log "window over; ${#jobs[@]} job(s) wait for the next window"
+      break
+    fi
+    mapfile -t jobs < <(queued)
+    if [ "${#jobs[@]}" -eq 0 ]; then
+      if [ "$idle" = 0 ]; then log "queue empty; looking again every ${NQ_POLL_S}s until $(when $(( end - NQ_MIN_LEFT_S )))"; idle=1; fi
+      sleep "$NQ_POLL_S"
+      continue
+    fi
+    idle=0
+    b=${jobs[0]%.sh}
+    d=$(date +%F)
+    mv "$Q/queue/$b.sh" "$Q/running/$b.sh" 2>/dev/null || continue   # removed meanwhile
+    owner=$(header owner "$Q/running/$b.sh")
+    purpose=$(header purpose "$Q/running/$b.sh")
+    gpu=""
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      gpu="; GPU memory used, total: $(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || true)"
+    fi
+    log "start $b (owner: ${owner:-?}; purpose: ${purpose:-?}; ${left}s left$gpu)"
+    rc=0
+    ( cd "$HOME" && NIGHT_QUEUE_JOB=$b exec timeout --signal=TERM --kill-after="$NQ_KILL_AFTER_S" "$left" \
+        bash "$Q/running/$b.sh" ) > "$Q/logs/$b.$d.log" 2>&1 < /dev/null || rc=$?
+    mv "$Q/running/$b.sh" "$Q/done/$b.$d.rc$rc.sh"
+    log "end $b rc $rc"
+  done
+}
+
+cmd_add() {
+  local script="" name="" prio=50 owner="${NIGHT_QUEUE_OWNER:-}" purpose="" needs=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --name) [ $# -ge 2 ] || die "add: --name needs a value"; name=$2; shift 2 ;;
+      --priority) [ $# -ge 2 ] || die "add: --priority needs a value"; prio=$2; shift 2 ;;
+      --owner) [ $# -ge 2 ] || die "add: --owner needs a value"; owner=$2; shift 2 ;;
+      --purpose) [ $# -ge 2 ] || die "add: --purpose needs a value"; purpose=$2; shift 2 ;;
+      --needs) [ $# -ge 2 ] || die "add: --needs needs a value"; needs=$2; shift 2 ;;
+      -*) die "add: unknown option $1" ;;
+      *) [ -z "$script" ] || die "add: one script at a time"; script=$1; shift ;;
+    esac
+  done
+  [ -n "$script" ] || die "add: which script? (night-queue add <script> --owner WHO --purpose TEXT)"
+  [ -f "$script" ] || die "add: no such file: $script"
+  [ -n "$owner" ] || die "add: say who is queueing it: --owner <your session or name> (it is logged)"
+  if [ -z "$purpose" ]; then
+    local hint=""
+    if [ -n "$NQ_POLICY" ]; then hint=". The policy for this machine: $NQ_POLICY"; fi
+    die "add: say what it is for: --purpose '<one line>'$hint"
+  fi
+  [[ $owner != *$'\n'* && $purpose != *$'\n'* && $needs != *$'\n'* ]] || die "add: --owner, --purpose and --needs are one line each"
+  [[ $prio =~ ^[0-9]{2}$ ]] || die "add: --priority is two digits, 00 (runs first) to 99 (runs last)"
+  bash -n "$script" || die "add: $script has a syntax error; not queued"
+  [ -n "$name" ] || name=$(basename -- "$script")
+  name=${name%.sh}
+  [[ $name =~ $NAME_RE ]] || die "add: job names use letters, digits, - and _ only: '$name' (pass --name)"
+  local job="${prio}_${name}" tmp w state t
+  ensure_dirs
+  if [ -e "$Q/queue/$job.sh" ] || [ -e "$Q/running/$job.sh" ]; then die "add: $job is already queued or running"; fi
+  tmp=$(mktemp "$Q/queue/.add.XXXXXX")
+  {
+    printf '#!/usr/bin/env bash\n# owner: %s\n# purpose: %s\n' "$owner" "$purpose"
+    if [ -n "$needs" ]; then printf '# needs: %s\n' "$needs"; fi
+    printf '# queued: %s from %s\n' "$(date -Is)" "$(realpath -- "$script")"
+    cat -- "$script"
+  } > "$tmp"
+  mv "$tmp" "$Q/queue/$job.sh"
+  log "queued $job (owner: $owner; purpose: $purpose)"
+  echo "queued $job"
+  if [ -n "$NQ_POLICY" ]; then echo "this machine's policy: $NQ_POLICY"; fi
+  w=$(window "$(date +%s)")
+  read -r state t <<<"$w"
+  if [ "$state" = out ]; then
+    echo "it runs in the next window, from $(when "$t")"
+  elif runner_up; then
+    echo "the runner is up; it starts once the jobs ahead of it finish"
+  else
+    echo "inside the window, but no runner is up: start one with 'systemctl --user start --no-block $UNIT.service'"
+  fi
+  echo "to be woken when it ends, run this in the background: night-queue wait $job"
+}
+
+last_end() { awk -v n="$1" '$2 == "end" && $3 == n && $4 == "rc" { rc = $5 } END { if (rc != "") print rc }'; }
+rc_meaning() {
+  case $1 in
+    0) echo "ok" ;;
+    124) echo "stopped at the window's end" ;;
+    137) echo "killed: it did not stop after TERM at the window's end" ;;
+    lost) echo "its runner died while it ran (a reboot or a stopped service)" ;;
+    *) echo "failed" ;;
+  esac
+}
+report() {
+  local log
+  log=$(ls -t "$Q"/logs/"$1".*.log 2>/dev/null | head -n 1 || true)
+  echo "night-queue job $1 ended rc $2 ($(rc_meaning "$2")); log: ${log:-none}"
+  if [ -n "$log" ]; then echo "--- last 25 lines"; tail -n 25 "$log"; fi
+  exit 0
+}
+
+cmd_wait() {
+  [ $# -eq 1 ] || die "wait: one job name"
+  local n L from rc
+  n=$(jobname "$1")
+  L="$Q/runner.log"
+  mkdir -p "$Q"; touch "$L"
+  from=$(wc -l < "$L")
+  if [ ! -e "$Q/queue/$n.sh" ] && [ ! -e "$Q/running/$n.sh" ]; then
+    rc=$(last_end "$n" < "$L")
+    [ -z "$rc" ] || report "$n" "$rc"
+    echo "$PROG: no job named $n (not queued, running or finished)" >&2
+    exit 4
+  fi
+  while :; do
+    rc=$(tail -n +"$((from + 1))" "$L" | last_end "$n")
+    [ -z "$rc" ] || report "$n" "$rc"
+    if [ ! -e "$Q/queue/$n.sh" ] && [ ! -e "$Q/running/$n.sh" ]; then
+      sleep 2   # the runner moves a job to done/ just before it logs the end
+      rc=$(tail -n +"$((from + 1))" "$L" | last_end "$n")
+      [ -z "$rc" ] || report "$n" "$rc"
+      echo "$PROG: $n left the queue without running (was it removed?)" >&2
+      exit 4
+    fi
+    if [ -e "$Q/queue/$n.sh" ] && tail -n +"$((from + 1))" "$L" | grep -q ' window over; '; then
+      echo "night-queue job $n did not run in this window; it stays queued for the next one"
+      exit 3
+    fi
+    sleep "${NIGHT_QUEUE_WAIT_POLL_S:-15}"
+  done
+}
+
+cmd_window() {
+  local at="" w state t
+  if [ $# -gt 0 ]; then
+    [ "$1" = --at ] && [ $# -eq 2 ] || die "window [--at HH:MM[:SS]]"
+    tod "$2" > /dev/null
+    at=$(date -d "$(date +%F) $2" +%s)
+  else
+    at=$(date +%s)
+  fi
+  w=$(window "$at")
+  read -r state t <<<"$w"
+  if [ "$state" = in ]; then echo "in $t (inside $NQ_START-$NQ_STOP; jobs stop $(when "$t"))"
+  else echo "out $t (outside $NQ_START-$NQ_STOP; it opens $(when "$t"))"; fi
+}
+
+cmd_status() {
+  local w state t f
+  w=$(window "$(date +%s)")
+  read -r state t <<<"$w"
+  echo "queue:   $Q"
+  if [ "$state" = in ]; then echo "window:  $NQ_START-$NQ_STOP, open now; jobs stop $(when "$t")"
+  else echo "window:  $NQ_START-$NQ_STOP, closed; opens $(when "$t")"; fi
+  [ -z "$NQ_POLICY" ] || echo "policy:  $NQ_POLICY"
+  if [ -f "$SYSTEMD_DIR/$UNIT.timer" ]; then
+    echo "timer:   $(systemctl --user is-enabled "$UNIT.timer" 2>/dev/null || echo unknown); runner $(runner_up && echo up || echo not running)"
+  else
+    echo "timer:   not installed (night-queue install)"
+  fi
+  ensure_dirs
+  for f in "$Q"/running/*.sh; do [ -e "$f" ] && echo "running: $(basename "$f" .sh) (owner: $(header owner "$f"); purpose: $(header purpose "$f"))"; done
+  while IFS= read -r f; do
+    [ -n "$f" ] && echo "queued:  ${f%.sh} (owner: $(header owner "$Q/queue/$f"); purpose: $(header purpose "$Q/queue/$f"))"
+  done < <(queued)
+  if [ -s "$Q/runner.log" ]; then echo "--- runner.log (last 10)"; tail -n 10 "$Q/runner.log"; fi
+}
+
+cmd_install() {
+  local enable=1 start=$NQ_START stop=$NQ_STOP dir=$NQ_DIR policy=$NQ_POLICY mem=$NQ_MEMORY_MAX nice=$NQ_NICE
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --start) [ $# -ge 2 ] || die "install: --start needs HH:MM"; start=$2; shift 2 ;;
+      --stop) [ $# -ge 2 ] || die "install: --stop needs HH:MM"; stop=$2; shift 2 ;;
+      --dir) [ $# -ge 2 ] || die "install: --dir needs a directory"; dir=$2; shift 2 ;;
+      --policy) [ $# -ge 2 ] || die "install: --policy needs a line of text"; policy=$2; shift 2 ;;
+      --memory-max) [ $# -ge 2 ] || die "install: --memory-max needs a size (e.g. 40G)"; mem=$2; shift 2 ;;
+      --nice) [ $# -ge 2 ] || die "install: --nice needs a number"; nice=$2; shift 2 ;;
+      --no-enable) enable=0; shift ;;
+      *) die "install: unknown option $1" ;;
+    esac
+  done
+  local s e
+  s=$(tod "$start"); e=$(tod "$stop")
+  [ "$s" -ne "$e" ] || die "install: --start and --stop are the same time"
+  [[ $nice =~ ^-?[0-9]+$ ]] || die "install: --nice is a number"
+  [[ -z $mem || $mem =~ ^[0-9]+[KMGT]?$ ]] || die "install: --memory-max is a size like 40G"
+  [[ $policy != *$'\n'* ]] || die "install: --policy is one line"
+  dir=$(realpath -m -- "$dir")
+  mkdir -p "$(dirname -- "$CONFIG")" "$dir" "$BIN_DIR" "$SYSTEMD_DIR"
+  {
+    echo "# night-queue settings, written by 'night-queue install' (run it again to change them)"
+    printf 'NQ_DIR=%q\nNQ_START=%q\nNQ_STOP=%q\nNQ_POLICY=%q\nNQ_MEMORY_MAX=%q\nNQ_NICE=%q\n' \
+      "$dir" "$start" "$stop" "$policy" "$mem" "$nice"
+  } > "$CONFIG"
+  local src dst
+  src=$(realpath -- "${BASH_SOURCE[0]}")
+  dst="$BIN_DIR/night-queue"
+  if [ "$src" != "$(realpath -m -- "$dst")" ]; then cp -- "$src" "$dst.new" && chmod 0755 "$dst.new" && mv -- "$dst.new" "$dst"; fi
+  local span=$(( (e - s + 86400) % 86400 + 900 )) esc_path=${PATH//%/%%}
+  {
+    echo "[Unit]"
+    echo "Description=night-queue runner: queued jobs one at a time, $start-$stop (night-queue status)"
+    echo "[Service]"
+    echo "Type=oneshot"
+    echo "ExecStart=\"${dst//%/%%}\" run"
+    echo "Environment=\"NIGHT_QUEUE_CONFIG=${CONFIG//%/%%}\""
+    echo "Environment=\"PATH=$esc_path\""
+    echo "TimeoutStartSec=${span}s"
+    echo "Nice=$nice"
+    if [ -n "$mem" ]; then echo "MemoryMax=$mem"; fi
+  } > "$SYSTEMD_DIR/$UNIT.service"
+  {
+    echo "[Unit]"
+    echo "Description=Start the night-queue runner at $start"
+    echo "[Timer]"
+    echo "OnCalendar=*-*-* $start"
+    echo "Persistent=true"
+    echo "AccuracySec=1s"
+    echo "[Install]"
+    echo "WantedBy=timers.target"
+  } > "$SYSTEMD_DIR/$UNIT.timer"
+  echo "settings: $CONFIG (queue $dir; window $start-$stop${policy:+; policy: $policy}${mem:+; MemoryMax $mem})"
+  echo "command:  $dst"
+  echo "units:    $SYSTEMD_DIR/$UNIT.service, $UNIT.timer"
+  if [ "$enable" = 1 ]; then
+    systemctl --user daemon-reload
+    systemctl --user enable --now "$UNIT.timer"
+    systemctl --user list-timers "$UNIT.timer" --no-pager 2>/dev/null | sed -n 2p || true
+    if command -v loginctl >/dev/null 2>&1 && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" = no ]; then
+      echo "warning: lingering is off for $(id -un), so user timers stop when you log out; an admin can run 'loginctl enable-linger $(id -un)'" >&2
+    fi
+  else
+    echo "not enabled (--no-enable): systemctl --user daemon-reload && systemctl --user enable --now $UNIT.timer"
+  fi
+  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "note: $BIN_DIR is not on PATH; call $dst by its full path" ;; esac
+}
+
+cmd_uninstall() {
+  [ $# -eq 0 ] || die "uninstall takes no arguments"
+  systemctl --user disable --now "$UNIT.timer" 2>/dev/null || true
+  rm -f -- "$SYSTEMD_DIR/$UNIT.timer" "$SYSTEMD_DIR/$UNIT.service"
+  systemctl --user daemon-reload 2>/dev/null || true
+  echo "removed the timer and service; a runner that is running finishes its window"
+  echo "kept: $CONFIG, $BIN_DIR/night-queue and the queue in $Q"
+}
+
+usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; }
+
+case ${1:-help} in
+  add | wait | status | window | run | install | uninstall) cmd=$1; shift; "cmd_$cmd" "$@" ;;
+  where) echo "$Q" ;;
+  version | --version) echo "night-queue $VERSION" ;;
+  help | -h | --help) usage ;;
+  *) die "unknown command '$1' (night-queue help)" ;;
+esac
