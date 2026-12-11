@@ -667,9 +667,10 @@ class NightQueue(unittest.TestCase):
 
     def test_release_lets_a_held_runner_start_at_its_next_look(self) -> None:
         self.open_for(14)
-        out = self.hold(dt.datetime.now() + dt.timedelta(hours=3)).stdout   # after the window: capped at its end
-        self.assertIn("is after the window's end, so the hold ends with the window", out)
+        end = int(self.nq("window").stdout.split()[1])
+        out = self.hold(dt.datetime.fromtimestamp(end)).stdout   # the window's stop: the whole night
         self.assertIn("so no job starts in this window", out)
+        self.assertEqual(self.held_until(), end)
         added = self.nq("add", str(self.job("freed", "echo freed\n")), "--owner", "t", "--purpose", "p").stdout
         self.assertIn("the queue is held: no job starts before", added)
         runner = self.start("run")
@@ -737,16 +738,23 @@ class NightQueue(unittest.TestCase):
 
     def test_hold_times_resolve_inside_the_window(self) -> None:
         now = dt.datetime.now().replace(microsecond=0)
-        self.window(hms(now + dt.timedelta(hours=1)), hms(now + dt.timedelta(hours=2)))   # opens in an hour
-        r = self.hold(now + dt.timedelta(minutes=30), check=False)
+        start, stop = now + dt.timedelta(hours=1), now + dt.timedelta(hours=2)
+        self.window(hms(start), hms(stop))   # opens in an hour
+        # a time outside the window is refused, whether it is before the opening, after the end, or earlier today
+        for outside in (now + dt.timedelta(minutes=30), now + dt.timedelta(hours=3), now - dt.timedelta(hours=1)):
+            with self.subTest(until=hms(outside)):
+                r = self.hold(outside, check=False)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(f"is outside the window; give a time inside it, or --until {hms(stop)}",
+                              r.stderr.replace(f" ({hms(start)}-{hms(stop)})", ""))
+        r = self.hold(start, check=False)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("comes before the window opens", r.stderr)
+        self.assertIn("is when the window opens", r.stderr)
         self.assertFalse((self.q / "hold").exists())
         self.hold(now + dt.timedelta(minutes=90))
         self.assertEqual(self.held_until(), int((now + dt.timedelta(minutes=90)).timestamp()))
-        r = self.hold(now + dt.timedelta(hours=3))
-        self.assertIn("after the window's end", r.stdout)
-        self.assertEqual(self.held_until(), int((now + dt.timedelta(hours=2)).timestamp()))
+        self.hold(stop)
+        self.assertEqual(self.held_until(), int(stop.timestamp()))
         self.open_for(60)
         r = self.hold(dt.datetime.now() - dt.timedelta(seconds=20), check=False)
         self.assertEqual(r.returncode, 2)
@@ -773,6 +781,25 @@ class NightQueue(unittest.TestCase):
         self.assertEqual(self.log().count("ignoring"), 1)
         self.assertIn("released an unreadable hold file", self.nq("release").stdout)
         self.assertFalse((self.q / "hold").exists())
+
+    def test_a_hand_edited_hold_cannot_crash_the_runner_or_stick(self) -> None:
+        self.open_for(8)
+        name = self.add("runs", "echo ran\n")
+        # a leading zero would be read as octal by bash arithmetic; too many digits overflow date
+        (self.q / "hold").write_text(f"until 0{int(time.time()) + 60}\nowner x\nreason r\n")
+        self.run_window()
+        self.assertIn(f"end {name} rc 0", self.log())
+        self.assertIn("ignoring", self.log())
+        (self.q / "hold").write_text("until 999999999999\nowner x\nreason r\n")
+        self.assertIn("released an unreadable hold file", self.nq("release").stdout)
+        self.assertFalse((self.q / "hold").exists())
+        self.open_for(60)
+        (self.q / "hold").mkdir()
+        self.assertEqual(self.nq("release", check=False).returncode, 2)
+        r = self.nq("hold", "--until", hms(dt.datetime.now() + dt.timedelta(seconds=30)), "--owner", "o",
+                    "--reason", "r", check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("is a directory", r.stderr)
 
     # -- install ---------------------------------------------------------------------------------------------------
     def test_install_writes_settings_units_and_the_command(self) -> None:

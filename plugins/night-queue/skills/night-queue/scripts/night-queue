@@ -116,7 +116,7 @@ jobname() {
   [[ $n =~ $NAME_RE ]] || die "job names use letters, digits, - and _ only: '$n'"
   echo "$n"
 }
-when() { date -d "@$1" '+%a %F %H:%M:%S'; }
+when() { date -d "@$1" '+%a %F %H:%M:%S' 2>/dev/null || echo "@$1"; }
 oneline() { local s=${1//$'\r'/ }; echo "${s//$'\n'/; }"; }
 dur() { printf '%dh%02dm' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )); }
 
@@ -148,15 +148,18 @@ read_hold() {
   HOLD_UNTIL="" HOLD_OWNER="" HOLD_REASON="" HOLD_SET=""
   [ -f "$Q/hold" ] || return 1
   local k v
-  while IFS=' ' read -r k v || [ -n "$k" ]; do
-    case $k in
-      until) HOLD_UNTIL=$v ;;
-      owner) HOLD_OWNER=$(oneline "$v") ;;
-      reason) HOLD_REASON=$(oneline "$v") ;;
-      set) HOLD_SET=$(oneline "$v") ;;
-    esac
-  done < "$Q/hold" 2>/dev/null || true
-  [[ $HOLD_UNTIL =~ ^[0-9]{1,12}$ ]] || { HOLD_UNTIL=""; return 1; }
+  {
+    while IFS=' ' read -r k v || [ -n "$k" ]; do
+      case $k in
+        until) HOLD_UNTIL=$v ;;
+        owner) HOLD_OWNER=$(oneline "$v") ;;
+        reason) HOLD_REASON=$(oneline "$v") ;;
+        set) HOLD_SET=$(oneline "$v") ;;
+      esac
+    done < "$Q/hold"
+  } 2>/dev/null || true
+  # no leading zero: bash arithmetic would read the number as octal
+  [[ $HOLD_UNTIL =~ ^[1-9][0-9]{0,10}$ ]] || { HOLD_UNTIL=""; return 1; }
 }
 # hold_on: a hold is in force now (and read_hold's variables describe it)
 hold_on() { read_hold && [ "$HOLD_UNTIL" -gt "$(date +%s)" ]; }
@@ -524,9 +527,9 @@ cmd_cancel() {
 }
 
 # hold: start no job before a time, in this window if it is open, else in the next one. The time must fall inside
-# that window: one after the window's end is capped at it, so a hold never outlives its night, and one before the
-# window opens, or already past, is refused. Running it again replaces the hold, whoever set it. Jobs keep their
-# deadline, so a hold only shortens their night.
+# the window, so a hold always ends by the window's end and never outlives its night. A time outside the window is
+# refused rather than capped (12:30 typed for 00:30 would otherwise hold the whole night), and so is one already past.
+# Running it again replaces the hold, whoever set it. Jobs keep their deadline, so a hold only shortens their night.
 cmd_hold() {
   local until="" owner="${NIGHT_QUEUE_OWNER:-}" reason="" v
   while [ $# -gt 0 ]; do
@@ -546,22 +549,24 @@ cmd_hold() {
   done
   [[ $owner =~ [^[:space:]] ]] || die "hold: say who is holding the queue: --owner <your session or name> (it is logged)"
   [[ $reason =~ [^[:space:]] ]] || die "hold: say why: --reason '<one line: who is using the machine, for what>'"
-  local now w state t ws="" we h capped=""
+  if ! in_window_tod "$u"; then
+    if [ "$u" -eq "$(tod "$NQ_START")" ]; then
+      die "hold: $until is when the window opens, so the hold would do nothing; give a later time inside the window ($NQ_START-$NQ_STOP)"
+    fi
+    die "hold: $until is outside the window ($NQ_START-$NQ_STOP); give a time inside it, or --until $NQ_STOP to hold the whole night"
+  fi
+  local now w state t ws="" we h
   now=$(date +%s)
   w=$(window "$now")
   read -r state t <<<"$w"
   if [ "$state" = in ]; then we=$t; else ws=$t; we=$(next_at "$ws" "$NQ_STOP"); fi
   h=$(next_at "$now" "$until")
-  if [ -n "$ws" ] && [ "$h" -le "$ws" ]; then
-    die "hold: $until comes before the window opens ($(when "$ws")), so the hold would do nothing; give a time inside the window ($NQ_START-$NQ_STOP)"
-  fi
-  if [ "$h" -gt "$we" ]; then
-    if in_window_tod "$u"; then
-      die "hold: $until has already passed in this window, which ends $(when "$we"); 'night-queue release' clears a hold"
-    fi
-    h=$we capped=1
+  # a time inside the window lands in this window, or (outside it) in the next one; past its end means it has passed
+  if [ "$h" -gt "$we" ] || { [ -n "$ws" ] && [ "$h" -le "$ws" ]; }; then
+    die "hold: $until has already passed in this window, which ends $(when "$we"); 'night-queue release' clears a hold"
   fi
   ensure_dirs
+  [ ! -d "$Q/hold" ] || die "hold: $Q/hold is a directory; move it out of the way first"
   # one hold or release at a time, so each logs what it replaced; the runner's lock is not involved
   exec 7>>"$Q/.hold.lock"
   flock -w 10 7 || die "hold: another hold or release has the hold's lock; try again"
@@ -571,12 +576,10 @@ cmd_hold() {
   printf 'until %s\nowner %s\nreason %s\nset %s\n' "$h" "$owner" "$reason" "$(date -Is)" > "$tmp"
   mv -f -- "$tmp" "$Q/hold"
   local extra=""
-  if [ -n "$capped" ]; then extra="; $until was capped at the end of the window"; fi
-  if [ -n "$prev" ]; then extra="$extra; it replaces the hold until $prev"; fi
+  if [ -n "$prev" ]; then extra="; it replaces the hold until $prev"; fi
   log "hold until $(when "$h") (owner: $owner; reason: $reason)$extra"
   exec 7>&-
   echo "held: no job starts before $(when "$h")"
-  if [ -n "$capped" ]; then echo "($until is after the window's end, so the hold ends with the window)"; fi
   if [ -n "$prev" ]; then echo "it replaces the hold until $prev"; fi
   local f any=""
   for f in "$Q"/running/*.sh; do
@@ -608,6 +611,7 @@ cmd_release() {
   exec 7>>"$Q/.hold.lock"
   flock -w 10 7 || die "release: another hold or release has the hold's lock; try again"
   if [ ! -e "$Q/hold" ]; then echo "no hold is set"; return 0; fi
+  [ ! -d "$Q/hold" ] || die "release: $Q/hold is a directory, not a hold; move it out of the way by hand"
   local what
   if hold_on; then what="the hold until $(when "$HOLD_UNTIL") (owner: ${HOLD_OWNER:-?}; reason: ${HOLD_REASON:-?})"
   elif [ -n "$HOLD_UNTIL" ]; then what="a hold that had already ended at $(when "$HOLD_UNTIL")"

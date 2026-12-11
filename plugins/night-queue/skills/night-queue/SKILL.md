@@ -83,9 +83,10 @@ night-queue release --owner "<your session>"      # once they have stopped (the 
 ```
 - Hold until a conservative estimate of when they'll stop. A hold that ends too early lets the load in while they
   still work; one that ends late only costs the night some time, because you release it as soon as they stop.
-- `--until` is a time inside the window: this window if it is open, else the next one. A time after the window's end
-  is capped at it, so a hold never outlives its night, even a forgotten one. A time before the window opens, or one
-  already past, is refused.
+- `--until` is a time inside the window: this window if it is open, else the next one. So a hold always ends by the
+  window's end, and even a forgotten one can't outlive its night. A time outside the window is refused, not capped
+  (12:30 typed for 00:30 would otherwise hold the whole night); to hold the whole night, give the window's stop time.
+  A time already past is refused too.
 - Run `hold` again to move the time, later or earlier. Any agent can move or release a hold; `hold` prints the one it
   replaced, and every hold and release is logged with its owner.
 - A hold stops jobs from starting. It doesn't stop a job that is already running: `hold` names it, and
