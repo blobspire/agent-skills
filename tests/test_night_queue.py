@@ -622,6 +622,158 @@ class NightQueue(unittest.TestCase):
         self.assertIn("queued:  50_ok (owner: me; purpose: p)", status)
         self.assertIn("policy:  lab research only", status)
 
+    # -- the hold --------------------------------------------------------------------------------------------------
+    def hold(self, until: dt.datetime, owner: str = "holder", reason: str = "robot in use",
+             check: bool = True) -> subprocess.CompletedProcess:
+        return self.nq("hold", "--until", hms(until), "--owner", owner, "--reason", reason, check=check)
+
+    def logged_at(self, needle: str) -> float:
+        """The Unix time of the first runner.log line containing `needle`."""
+        for line in self.log().splitlines():
+            if needle in line:
+                return dt.datetime.fromisoformat(line.split(" ", 1)[0]).timestamp()
+        self.fail(f"{needle!r} is not in runner.log:\n{self.log()}")
+
+    def wait_for_log(self, needle: str, seconds: float = 10) -> None:
+        for _ in range(int(seconds * 10)):
+            if needle in self.log():
+                return
+            time.sleep(0.1)
+        self.fail(f"{needle!r} did not appear in runner.log:\n{self.log()}")
+
+    def held_until(self) -> int:
+        return int(next(ln.split()[1] for ln in (self.q / "hold").read_text().splitlines() if ln.startswith("until ")))
+
+    def test_a_held_runner_starts_jobs_once_the_hold_ends_with_the_same_deadline(self) -> None:
+        self.open_for(12)
+        end = int(self.nq("window").stdout.split()[1])
+        name = self.add("after", 'echo "end=$NIGHT_END"\n')
+        until = dt.datetime.now().replace(microsecond=0) + dt.timedelta(seconds=4)
+        out = self.hold(until).stdout
+        self.assertIn(f"held: no job starts before {until:%a %F %H:%M:%S}", out)
+        self.assertIn("a hold doesn't stop a job that is already running (none is running now)", out)
+        self.assertIn(f"hold:    no job starts before {until:%a %F %H:%M:%S} (owner: holder; reason: robot in use)",
+                      self.nq("status").stdout)
+        runner = self.start("run")
+        self.wait_for_log("held: no job starts before")
+        self.assertNotIn(f"start {name}", self.log())
+        runner.wait(timeout=40)
+        self.assertGreaterEqual(self.logged_at(f"start {name}"), until.timestamp())
+        self.assertIn(f"hold over (it ended at {until:%a %F %H:%M:%S}); jobs may start now", self.log())
+        self.assertIn(f"end {name} rc 0", self.log())
+        self.assertIn(f"end={end}", next((self.q / "logs").glob(f"{name}.*.log")).read_text())
+        self.assertEqual(self.log().count("held: "), 1)                  # logged once, not every poll
+        self.assertNotIn("hold:", self.nq("status").stdout.split("--- runner.log")[0])  # an ended hold isn't shown
+
+    def test_release_lets_a_held_runner_start_at_its_next_look(self) -> None:
+        self.open_for(14)
+        out = self.hold(dt.datetime.now() + dt.timedelta(hours=3)).stdout   # after the window: capped at its end
+        self.assertIn("is after the window's end, so the hold ends with the window", out)
+        self.assertIn("so no job starts in this window", out)
+        added = self.nq("add", str(self.job("freed", "echo freed\n")), "--owner", "t", "--purpose", "p").stdout
+        self.assertIn("the queue is held: no job starts before", added)
+        runner = self.start("run")
+        self.wait_for_log("held: no job starts before")
+        time.sleep(1.5)
+        self.assertNotIn("start 50_freed", self.log())
+        out = self.nq("release", "--owner", "releaser").stdout
+        self.assertIn("released the hold until", out)
+        self.assertIn("the runner looks at the queue again within 1s", out)
+        self.assertIn("ended rc 0", self.nq("wait", "50_freed", timeout=30).stdout)
+        self.assertIn("release by releaser: cleared the hold until", self.log())
+        self.assertIn("hold over (released)", self.log())
+        self.assertFalse((self.q / "hold").exists())
+        self.assertEqual(self.nq("release").stdout.strip(), "no hold is set")
+        runner.wait(timeout=30)
+
+    def test_a_hold_does_not_stop_a_running_job_but_holds_the_next(self) -> None:
+        self.open_for(16)
+        first = self.add("busy", "sleep 3\necho first-done\n", "--priority", "10")
+        second = self.add("next", "echo next\n", "--priority", "20")
+        runner = self.start("run")
+        for _ in range(50):
+            if (self.q / "running" / f"{first}.pid").exists():
+                break
+            time.sleep(0.1)
+        until = dt.datetime.now().replace(microsecond=0) + dt.timedelta(seconds=6)
+        out = self.hold(until).stdout
+        self.assertIn(f"{first} keeps running (night-queue cancel {first} stops it)", out)
+        runner.wait(timeout=40)
+        self.assertIn(f"end {first} rc 0\n", self.log())
+        self.assertLess(self.logged_at(f"end {first}"), until.timestamp())
+        self.assertGreaterEqual(self.logged_at(f"start {second}"), until.timestamp())
+
+    def test_hold_again_moves_the_time_earlier_or_later(self) -> None:
+        self.open_for(14)
+        now = dt.datetime.now().replace(microsecond=0)
+        self.hold(now + dt.timedelta(seconds=8))
+        later = self.hold(now + dt.timedelta(seconds=10), owner="second", reason="longer").stdout
+        self.assertIn(f"it replaces the hold until {now + dt.timedelta(seconds=8):%a %F %H:%M:%S} (owner: holder",
+                      later)
+        soon = now + dt.timedelta(seconds=3)
+        earlier = self.hold(soon, owner="third", reason="done sooner").stdout
+        self.assertIn(f"held: no job starts before {soon:%a %F %H:%M:%S}", earlier)
+        self.assertIn("owner: third; reason: done sooner", self.nq("status").stdout)
+        self.assertEqual(self.held_until(), int(soon.timestamp()))
+        name = self.add("soon", "echo soon\n")
+        runner = self.start("run")
+        self.assertIn("ended rc 0", self.nq("wait", name, timeout=30).stdout)
+        self.assertGreaterEqual(self.logged_at(f"start {name}"), soon.timestamp())
+        self.assertEqual(self.log().count("it replaces the hold until"), 2)
+        runner.wait(timeout=30)
+
+    def test_a_hold_that_leaves_too_little_time_starts_nothing(self) -> None:
+        self.open_for(10, min_left=6)
+        name = self.add("late", "echo should-not-run\n")
+        waiter = self.start("wait", name)
+        out = self.hold(dt.datetime.now() + dt.timedelta(seconds=5)).stdout
+        self.assertIn("so no job starts in this window", out)
+        self.run_window()
+        out, _ = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 3, out)
+        self.assertIn("held: no job starts before", self.log())
+        self.assertNotIn(f"start {name}", self.log())
+        self.assertIn("window over; 1 job(s) wait", self.log())
+
+    def test_hold_times_resolve_inside_the_window(self) -> None:
+        now = dt.datetime.now().replace(microsecond=0)
+        self.window(hms(now + dt.timedelta(hours=1)), hms(now + dt.timedelta(hours=2)))   # opens in an hour
+        r = self.hold(now + dt.timedelta(minutes=30), check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("comes before the window opens", r.stderr)
+        self.assertFalse((self.q / "hold").exists())
+        self.hold(now + dt.timedelta(minutes=90))
+        self.assertEqual(self.held_until(), int((now + dt.timedelta(minutes=90)).timestamp()))
+        r = self.hold(now + dt.timedelta(hours=3))
+        self.assertIn("after the window's end", r.stdout)
+        self.assertEqual(self.held_until(), int((now + dt.timedelta(hours=2)).timestamp()))
+        self.open_for(60)
+        r = self.hold(dt.datetime.now() - dt.timedelta(seconds=20), check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("has already passed in this window", r.stderr)
+        for args in (["--until", "24:00", "--owner", "o", "--reason", "r"],
+                     ["--until", "7:50", "--owner", "o", "--reason", "r"],
+                     ["--owner", "o", "--reason", "r"],
+                     ["--until", hms(now + dt.timedelta(seconds=30)), "--reason", "r"],
+                     ["--until", hms(now + dt.timedelta(seconds=30)), "--owner", "o", "--reason", " "],
+                     ["--until", hms(now + dt.timedelta(seconds=30)), "--owner", "o", "--reason", "two\nlines"],
+                     ["--until", hms(now + dt.timedelta(seconds=30)), "--owner", "o", "--reason", "r", "extra"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.nq("hold", *args, check=False).returncode, 2)
+        self.assertEqual(self.nq("release", "stray", check=False).returncode, 2)
+
+    def test_an_unreadable_hold_is_ignored_and_release_removes_it(self) -> None:
+        self.open_for(6)
+        self.q.mkdir(parents=True, exist_ok=True)
+        (self.q / "hold").write_text("until soon\nowner x\n")
+        self.assertIn("hold:    ignored", self.nq("status").stdout)
+        name = self.add("runs", "echo ran\n")
+        self.run_window()
+        self.assertIn(f"end {name} rc 0", self.log())
+        self.assertEqual(self.log().count("ignoring"), 1)
+        self.assertIn("released an unreadable hold file", self.nq("release").stdout)
+        self.assertFalse((self.q / "hold").exists())
+
     # -- install ---------------------------------------------------------------------------------------------------
     def test_install_writes_settings_units_and_the_command(self) -> None:
         r = self.nq("install", "--start", "00:00", "--stop", "07:50", "--dir", str(self.q), "--policy",
