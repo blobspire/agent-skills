@@ -1,6 +1,6 @@
 ---
 name: night-queue
-description: Run heavy jobs (GPU runs, long simulations, smoke tests of cluster jobs before you submit them) on a shared machine during its off-hours window, through one queue that every agent on the machine shares. Jobs run one at a time and stop when the window ends, and the agent that queued a job is woken when it finishes, so it can queue a follow-up the same night. Use whenever the user says to use a machine overnight, at night or off-hours, before starting a heavy job on a machine other people use by day, when several agents would otherwise share one GPU, or to set the queue up on a new machine.
+description: Run heavy jobs (GPU runs, long simulations, smoke tests of cluster jobs before you submit them) on a shared machine during its off-hours window, through one queue that every agent on the machine shares. Jobs run one at a time and stop when the window ends, and the agent that queued a job is woken when it finishes, so it can queue a follow-up the same night. Use whenever the user says to use a machine overnight, at night or off-hours, before starting a heavy job on a machine other people use by day, when several agents would otherwise share one GPU, to push the night's start back while someone still works on the machine (a person driving a real robot past the window's start), or to set the queue up on a new machine.
 ---
 
 # Night queue
@@ -73,6 +73,30 @@ night-queue wait 30_job        # start this in the background, right away
   into your state file, and pick it up in the morning.
 - In the morning, report what ran, each rc, where the logs are, and what waits for the next night.
 
+## Push the start back while someone works
+The night's load can starve work that is still going on when the window opens. A person driving hardware from the
+machine past the start (a real robot, whose control loop misses its deadlines on a loaded machine) is the main case.
+Hold the queue, so no job starts until they are done:
+```
+night-queue hold --until 01:30 --owner "<your session>" --reason "<one line: who is using the machine, for what>"
+night-queue release --owner "<your session>"      # once they have stopped (the robot is off)
+```
+- Hold until a conservative estimate of when they'll stop. A hold that ends too early lets the load in while they
+  still work; one that ends late only costs the night some time, because you release it as soon as they stop.
+- `--until` is a time inside the window: this window if it is open, else the next one. So a hold always ends by the
+  window's end, and even a forgotten one can't outlive its night. A time outside the window is refused, not capped
+  (12:30 typed for 00:30 would otherwise hold the whole night); to hold the whole night, give the window's stop time.
+  A time already past is refused too.
+- Run `hold` again to move the time, later or earlier. Any agent can move or release a hold; `hold` prints the one it
+  replaced, and every hold and release is logged with its owner.
+- A hold stops jobs from starting. It doesn't stop a job that is already running: `hold` names it, and
+  `night-queue cancel <job>` stops it if it must.
+- A hold doesn't move the deadline: jobs still stop at the window's end (`$NIGHT_END`), so it shortens their night.
+  The runner still starts no job with less than `NQ_MIN_LEFT_S` left (600 s by default).
+- The runner reads the hold at least once a minute (`NQ_POLL_S`), so a job starts within a minute of a release.
+  `status` shows the hold (until when, who set it and why), and `runner.log` records each hold, release, and the
+  hold's end.
+
 ## Set it up (once per machine)
 Ask the machine's owner first. Setup installs a systemd user timer that runs queued jobs every night, and the owner
 chooses the window and the policy.
@@ -104,7 +128,9 @@ chooses the window and the policy.
 | `add <script> --owner W --purpose P [--needs N] [--priority NN] [--name X]` | queue a job |
 | `wait <job>` | block until the job ends, then print its rc and the end of its log |
 | `cancel <job>` | drop a queued job, or stop a running one |
-| `status` | window, policy, timer, running and queued jobs, recent log |
+| `hold --until HH:MM --owner W --reason R` | start no job before then (run it again to move the time) |
+| `release [--owner W]` | clear the hold |
+| `status` | window, policy, timer, any hold, running and queued jobs, recent log |
 | `window [--at [YYYY-MM-DD] HH:MM]` | whether a time is inside the window, and when jobs stop |
 | `where` | the queue directory |
 | `run` | the runner (the timer starts it; inside the window you can start it with `systemctl --user start --no-block night-queue.service`) |
@@ -112,13 +138,16 @@ chooses the window and the policy.
 
 The queue directory holds `queue/`; `running/` (the job, plus `<job>.pid`, which identifies its processes);
 `done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end` or `-cancelled` after the rc when that applies, or
-`.lost.sh`); `logs/<job>.<date>_<time>.log`; and `runner.log`, with a line for every job queued, started, ended and
-cancelled, its owner, purpose and the GPU memory in use at its start.
+`.lost.sh`); `logs/<job>.<date>_<time>.log`; `hold`, while a hold is set (an ended one may stay; it is ignored); and
+`runner.log`, with a line for every job queued, started, ended and cancelled, its owner, purpose and the GPU memory
+in use at its start, and for every hold and release.
 
 ## Limits
 - One job at a time. Small jobs aren't packed beside a big one.
-- The window's end is enforced. Its start is simply when the timer fires. A runner started outside the window does
-  nothing.
+- The window's end is enforced. Its start is when the timer fires, or when a hold ends. A runner started outside the
+  window does nothing.
+- A hold is set by hand. Nothing notices that the machine is in use, so the agent working with the person sets and
+  releases it.
 - While the runner works, `systemctl --user is-active night-queue.service` prints `activating`, not `active` (it is
   a oneshot service).
 - Owner and purpose are what each agent says. They make a record, not access control: the queue runs whatever the
