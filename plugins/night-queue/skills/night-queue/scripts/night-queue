@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
 # night-queue: one shared off-hours job queue for the agents on a machine. Jobs run one at a time inside a nightly
-# window, each is stopped when the window ends, and the agent that queued a job can be woken when it ends.
+# window, and also whenever the machine is idle if the owner set an idle check. A job is stopped when the window ends,
+# or when the idle check says someone needs the machine (then it goes back in the queue), and the agent that queued
+# a job can be woken when it ends.
 # Part of https://github.com/blobspire/agent-skills (MIT). Needs Linux with a systemd user session, bash 4.4+, GNU
 # date (or uutils), find, awk and cmp, flock and timeout.
 #
 #   night-queue add <script> --owner WHO --purpose TEXT [--name NAME] [--priority NN] [--needs TEXT]
+#                            [--max-runtime DURATION] [--night-only]
 #   night-queue wait <job>                block until the job ends, then print its rc and the end of its log
 #   night-queue cancel <job>              drop a queued job, or stop a running one
 #   night-queue hold --until HH:MM --owner WHO --reason TEXT
 #                                         start no job before then (the machine is still in use); again to move it
 #   night-queue release [--owner WHO]     clear the hold
-#   night-queue status                    the window, the policy, the timer, any hold, what is running and queued
+#   night-queue status                    the window, the mode, the idle check, the timer, any hold, the jobs
 #   night-queue window [--at [YYYY-MM-DD] HH:MM[:SS]]   is that time inside the window, and when do jobs stop
 #   night-queue where                     the queue directory
-#   night-queue run                       the runner (the timer starts it at the window's start and after boot)
+#   night-queue run                       the runner (the timer starts it at the window's start and after boot;
+#                                         with an idle check it stays up)
 #   night-queue install [--start HH:MM] [--stop HH:MM] [--dir DIR] [--policy TEXT] [--memory-max SIZE]
-#                       [--nice N] [--no-enable]
+#                       [--nice N] [--idle-check CMD] [--idle-settle DURATION] [--no-enable]
 #   night-queue uninstall
 #   night-queue version
 set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
-VERSION=1.1.0
+VERSION=1.2.0
 PROG=night-queue
 UNIT=night-queue
 CONFIG="${NIGHT_QUEUE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/night-queue/config}"
@@ -35,18 +39,34 @@ NQ_STOP=07:50        # a running job gets TERM, then KILL after NQ_KILL_AFTER_S;
 NQ_POLICY=""         # one line shown to every agent that queues a job: what this machine's nights are for
 NQ_MEMORY_MAX=""     # systemd MemoryMax for the runner and its jobs (empty: no cap)
 NQ_NICE=10
+NQ_IDLE_CHECK=""     # a command: exit 0 when nobody needs the machine, else busy, printing a one-line reason. Set,
+                     # jobs also run outside the window while it passes, and any job stops when it fails
 NQ_POLL_S=60         # an empty queue is looked at again this often
 NQ_MIN_LEFT_S=600    # no job starts with less than this left before NQ_STOP
 NQ_KILL_AFTER_S=120  # after TERM, a job (and anything it left behind) gets this long before KILL
+NQ_IDLE_SETTLE_S=900 # outside the window, a job starts only after the idle check has passed this long without a break
+NQ_IDLE_POLL_S=30    # the idle check runs this often while a job waits to start or runs
+NQ_IDLE_TIMEOUT_S=20 # an idle check that takes longer counts as busy
+NQ_MAX_RUNTIME_S=14400  # a job started outside the window stops after this, unless it was added with --max-runtime
 if [ -f "$CONFIG" ]; then
   # shellcheck disable=SC1090
   . "$CONFIG"
 fi
+for _v in NQ_POLL_S NQ_MIN_LEFT_S NQ_KILL_AFTER_S NQ_IDLE_SETTLE_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S; do
+  # a leading zero would make bash arithmetic read the number as octal
+  if [[ ${!_v} =~ ^0+[0-9]{1,9}$ ]]; then printf -v "$_v" '%d' "$(( 10#${!_v} ))"; fi
+done
 Q=$NQ_DIR
 
 die() { echo "$PROG: $*" >&2; exit 2; }
 log() { mkdir -p "$Q"; echo "$(date -Is) $*" >> "$Q/runner.log"; }
 stamp() { date +%F_%H%M%S; }
+idle_on() { [ -n "$NQ_IDLE_CHECK" ]; }
+# secs <duration>: 90, 90s, 15m, 4h or 1h30m in seconds; fails on anything else
+secs() {
+  [ -n "$1" ] && [[ $1 =~ ^(([0-9]{1,5})h)?(([0-9]{1,6})m)?(([0-9]{1,8})s?)?$ ]] || return 1
+  echo $(( 10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0} ))
+}
 
 # Seconds since midnight of HH:MM or HH:MM:SS.
 tod() {
@@ -59,11 +79,14 @@ check_settings() {
   s=$(tod "$NQ_START") || exit 2
   e=$(tod "$NQ_STOP") || exit 2
   [ "$s" -ne "$e" ] || die "the window's start and stop are the same time ($NQ_START)"
-  for v in NQ_POLL_S NQ_MIN_LEFT_S NQ_KILL_AFTER_S; do
-    [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number of seconds, not '${!v}'"
+  for v in NQ_POLL_S NQ_MIN_LEFT_S NQ_KILL_AFTER_S NQ_IDLE_SETTLE_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S; do
+    [[ ${!v} =~ ^[0-9]{1,9}$ ]] || die "$v must be a whole number of seconds, not '${!v}'"
   done
-  [ "$NQ_POLL_S" -ge 1 ] && [ "$NQ_KILL_AFTER_S" -ge 1 ] || die "NQ_POLL_S and NQ_KILL_AFTER_S must be at least 1"
+  for v in NQ_POLL_S NQ_KILL_AFTER_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S; do
+    [ "${!v}" -ge 1 ] || die "$v must be at least 1"
+  done
   [[ $NQ_NICE =~ ^-?[0-9]+$ ]] && [ "$NQ_NICE" -ge -20 ] && [ "$NQ_NICE" -le 19 ] || die "NQ_NICE must be -20 to 19"
+  [[ $NQ_IDLE_CHECK != *[$'\n\r']* ]] || die "NQ_IDLE_CHECK is one line"
 }
 
 # at_epoch <YYYY-MM-DD> <HH:MM[:SS]>: that wall-clock time as a Unix time. A time that doesn't exist that day (the
@@ -109,6 +132,16 @@ queued() { find "$Q/queue" -maxdepth 1 -type f -name '*.sh' ! -name '.*' -printf
 # newest <dir> <glob>: the newest matching file name by modification time (runs are touched when they end)
 newest() { find "$1" -maxdepth 1 -name "$2" -printf '%T@ %f\n' 2>/dev/null | LC_ALL=C sort -n | tail -n 1 | cut -d' ' -f2- || true; }
 header() { awk -v k="# $1:" 'index($0, k) == 1 { s = substr($0, length(k) + 1); sub(/^[ \t]+/, "", s); print s; exit }' "$2" 2>/dev/null || true; }
+# night_only <job file>: the job was added with --night-only, so it never starts outside the window
+night_only() { [ "$(header night-only "$1")" = yes ]; }
+# idle_eligible <job file>: the job may start outside the window, when the machine is idle
+idle_eligible() { idle_on && ! night_only "$1"; }
+# max_runtime <job file>: how long the job may run when it starts outside the window, in seconds
+max_runtime() {
+  local m
+  m=$(header max-runtime "$1")
+  if [[ $m =~ ^[1-9][0-9]{0,8}$ ]]; then echo "$m"; else echo "$NQ_MAX_RUNTIME_S"; fi
+}
 runner_up() { [ -e "$Q/.lock" ] && ! flock -n "$Q/.lock" true; }
 jobname() {
   local n
@@ -119,6 +152,17 @@ jobname() {
 when() { date -d "@$1" '+%a %F %H:%M:%S' 2>/dev/null || echo "@$1"; }
 oneline() { local s=${1//$'\r'/ }; echo "${s//$'\n'/; }"; }
 dur() { printf '%dh%02dm' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )); }
+# span <seconds>: a short human duration, rounded down (45s, 15m, 4h, 1h30m)
+span() {
+  local s=$1
+  if [ "$s" -lt 120 ]; then echo "${s}s"
+  elif [ "$s" -lt 3600 ]; then echo "$(( s / 60 ))m"
+  elif [ $(( s % 3600 / 60 )) -eq 0 ]; then echo "$(( s / 3600 ))h"
+  else echo "$(( s / 3600 ))h$(( s % 3600 / 60 ))m"; fi
+}
+# nap <seconds>: sleep in a way a signal to the runner interrupts at once
+SLEEP_PID=""
+nap() { sleep "$1" & SLEEP_PID=$!; wait "$SLEEP_PID" || true; SLEEP_PID=""; }
 
 # next_at <epoch> <HH:MM[:SS]>: the first moment after <epoch> when the clock shows that time
 next_at() {
@@ -164,6 +208,86 @@ read_hold() {
 # hold_on: a hold is in force now (and read_hold's variables describe it)
 hold_on() { read_hold && [ "$HOLD_UNTIL" -gt "$(date +%s)" ]; }
 hold_desc() { echo "no job starts before $(when "$HOLD_UNTIL") (owner: ${HOLD_OWNER:-?}; reason: ${HOLD_REASON:-?})"; }
+
+# The idle check. run_check runs the owner's command once: in $HOME, with no stdin, for at most NQ_IDLE_TIMEOUT_S,
+# with NIGHT_QUEUE_DIR, and NIGHT_QUEUE_JOB and NIGHT_QUEUE_JOB_PGID while a job runs (the check runs in the runner's
+# cgroup, which is also the job's, so it can tell the queue's own load apart). It sets CHECK_RC (0: idle) and
+# CHECK_REASON (the first line it printed). A timeout, a crash or a command that can't run counts as busy.
+CHECK_PID="" CHECK_RC=1 CHECK_REASON=""
+run_check() {
+  local out rc=0 line
+  out=$(mktemp "${Q}/.idle-check.XXXXXX" 2>/dev/null || mktemp)
+  ( cd "$HOME" && NIGHT_QUEUE_DIR=$Q NIGHT_QUEUE_JOB=${CUR_JOB:-} NIGHT_QUEUE_JOB_PGID=${CUR_PID:-} \
+      exec timeout --kill-after=2 "$NQ_IDLE_TIMEOUT_S" bash -c "$NQ_IDLE_CHECK" ) > "$out" 2>&1 < /dev/null 7>&- 8>&- 9>&- &
+  CHECK_PID=$!
+  wait "$CHECK_PID" || rc=$?   # a signal to the runner interrupts this wait at once
+  CHECK_PID=""
+  line=$(awk 'NF { print; exit }' "$out" 2>/dev/null | cut -c1-300 || true)
+  rm -f -- "$out"
+  line=$(oneline "$line")
+  case $rc in
+    0) ;;
+    124 | 137) line="the idle check took over ${NQ_IDLE_TIMEOUT_S}s, so it counts as busy" ;;
+    126 | 127) line="the idle check could not run (rc $rc)${line:+: $line}" ;;
+    *) if [ "$rc" -gt 128 ]; then line="the idle check died (signal $(( rc - 128 )))${line:+: $line}"
+       else line=${line:-"the idle check said busy (rc $rc) without a reason"}; fi ;;
+  esac
+  CHECK_RC=$rc CHECK_REASON=$line
+}
+
+# The idle state, $Q/idle: lines "checked <Unix time>", "result idle|busy", "since <when this result began>",
+# "busy_at <the last busy result, 0 for none>", "reason <text>". Written after every check; read, never sourced.
+# read_idle sets ID_CHECKED, ID_RESULT, ID_SINCE, ID_BUSY_AT and ID_REASON; it fails when there is no valid record.
+read_idle() {
+  ID_CHECKED="" ID_RESULT="" ID_SINCE="" ID_BUSY_AT=0 ID_REASON=""
+  [ -f "$Q/idle" ] || return 1
+  local k v
+  {
+    while IFS=' ' read -r k v || [ -n "$k" ]; do
+      case $k in
+        checked) ID_CHECKED=$v ;;
+        result) ID_RESULT=$v ;;
+        since) ID_SINCE=$v ;;
+        busy_at) [[ $v =~ ^[1-9][0-9]{0,10}$ ]] && ID_BUSY_AT=$v ;;
+        reason) ID_REASON=$(oneline "$v") ;;
+      esac
+    done < "$Q/idle"
+  } 2>/dev/null || true
+  [[ $ID_CHECKED =~ ^[1-9][0-9]{0,10}$ ]] && [[ $ID_RESULT =~ ^(idle|busy)$ ]] || { ID_CHECKED=""; return 1; }
+  [[ $ID_SINCE =~ ^[1-9][0-9]{0,10}$ ]] || ID_SINCE=$ID_CHECKED
+}
+# idle_check: run the check, record it, and log when its result changes. Succeeds when the machine is idle. Sets
+# IDLE_SINCE (when the current run of this result began; a gap in checking starts a new one) and IDLE_BUSY_AT.
+IDLE_SINCE=0 IDLE_BUSY_AT=0
+idle_check() {
+  local now result since busy_at tmp gap=$(( 2 * NQ_IDLE_POLL_S + NQ_IDLE_TIMEOUT_S + 5 ))
+  run_check
+  now=$(date +%s)
+  result=busy
+  if [ "$CHECK_RC" = 0 ]; then result=idle; fi
+  since=$now
+  if read_idle && [ "$ID_RESULT" = "$result" ] && [ $(( now - ID_CHECKED )) -le "$gap" ]; then
+    since=$ID_SINCE
+  else
+    log "idle check: $result${CHECK_REASON:+ ($CHECK_REASON)}"
+  fi
+  busy_at=$ID_BUSY_AT
+  if [ "$result" = busy ]; then busy_at=$now; fi
+  if tmp=$(mktemp "$Q/.idle.XXXXXX" 2>/dev/null); then
+    printf 'checked %s\nresult %s\nsince %s\nbusy_at %s\nreason %s\n' "$now" "$result" "$since" "$busy_at" \
+      "$CHECK_REASON" > "$tmp" && mv -f -- "$tmp" "$Q/idle" || rm -f -- "$tmp"
+  fi
+  IDLE_SINCE=$since IDLE_BUSY_AT=$busy_at
+  [ "$result" = idle ]
+}
+# settled <mode> <now>: after a passing idle_check, whether a job may start. Outside the window the check must have
+# passed without a break for NQ_IDLE_SETTLE_S. Inside it, a job starts at once unless the check said busy within the
+# last NQ_IDLE_SETTLE_S (then the same settle applies): the window is the owner's time for the queue, and there the
+# check only has to catch someone still at work.
+settled() {
+  [ $(( $2 - IDLE_SINCE )) -ge "$NQ_IDLE_SETTLE_S" ] && return 0
+  [ "$1" = window ] && [ $(( $2 - IDLE_BUSY_AT )) -ge "$NQ_IDLE_SETTLE_S" ]
+}
 
 # proc_start <pid>: the process's start time in clock ticks since boot (field 22 of /proc/<pid>/stat)
 proc_start() {
@@ -219,7 +343,7 @@ mark_lost() {
   local lost
   lost="$Q/done/$1.$(stamp).lost.sh"
   if mv -- "$Q/running/$1.sh" "$lost" 2>/dev/null; then touch -- "$lost"; fi
-  rm -f -- "$Q/running/$1.pid" "$Q/running/$1.cancel"
+  rm -f -- "$Q/running/$1.pid" "$Q/running/$1.cancel" "$Q/running/$1.preempt"
   log "end $(oneline "$1") rc lost (its runner died while it ran)"
 }
 recover_if_idle() {
@@ -229,20 +353,50 @@ recover_if_idle() {
   exec 8>&-
 }
 
-# run_job <name> <seconds left> <log file> <end>: run one job under the deadline, then stop whatever it left behind
-# in its process group, so the next job runs alone. Sets JOB_RC.
-CUR_PID="" CUR_JOB="" SLEEP_PID=""
+# watch_job <pid> <job>: while a job runs and an idle check is set, run the check every NQ_IDLE_POLL_S. When it says
+# busy, leave its reason in running/<job>.preempt and stop the job the way the window's end does: TERM to the job's
+# process group, KILL after NQ_KILL_AFTER_S. Runs in a subshell beside the job, never in its process group.
+watch_job() {
+  local pid=$1 b=$2 sp=""
+  trap '[ -z "$sp" ] || kill "$sp" 2>/dev/null; [ -z "$CHECK_PID" ] || kill -TERM -- "-$CHECK_PID" 2>/dev/null; exit 0' TERM
+  while :; do
+    sleep "$NQ_IDLE_POLL_S" & sp=$!
+    wait "$sp" || true
+    sp=""
+    kill -0 "$pid" 2>/dev/null || exit 0
+    if ! idle_check; then
+      kill -0 "$pid" 2>/dev/null || exit 0   # it ended by itself meanwhile: let it be recorded as it ended
+      printf '%s\n' "$CHECK_REASON" > "$Q/running/$b.preempt"
+      stop_group "$pid" "$NQ_KILL_AFTER_S"
+      exit 0
+    fi
+  done
+}
+
+# run_job <name> <seconds left> <log file> <end> <mode>: run one job under the deadline (watched by the idle check,
+# when one is set), then stop whatever it left behind in its process group, so the next job runs alone. Sets JOB_RC.
+CUR_PID="" CUR_JOB="" WD_PID=""
 run_job() {
-  local b=$1 left=$2 logf=$3 end=$4 f="$Q/running/$1.sh" pid grace
+  local b=$1 left=$2 logf=$3 end=$4 mode=$5 f="$Q/running/$1.sh" pid grace
   local -a cmd
   if [ "$(head -c 2 -- "$f")" = '#!' ]; then chmod u+x -- "$f"; cmd=("$f"); else cmd=(bash "$f"); fi
-  ( cd "$HOME" && NIGHT_QUEUE_JOB=$b exec timeout --signal=TERM --kill-after="$NQ_KILL_AFTER_S" "$left" "${cmd[@]}" ) \
-    > "$logf" 2>&1 < /dev/null 9>&- &
+  ( cd "$HOME" && NIGHT_QUEUE_JOB=$b NIGHT_END=$end NIGHT_QUEUE_MODE=$mode \
+      exec timeout --signal=TERM --kill-after="$NQ_KILL_AFTER_S" "$left" "${cmd[@]}" ) > "$logf" 2>&1 < /dev/null 9>&- &
   pid=$!
   CUR_PID=$pid CUR_JOB=$b
   echo "$pid $(proc_start "$pid" || echo 0) $(boot_id)" > "$Q/running/$b.pid"
+  if idle_on; then
+    watch_job "$pid" "$b" 9>&- &
+    WD_PID=$!
+  fi
   JOB_RC=0
   wait "$pid" || JOB_RC=$?
+  if [ -n "$WD_PID" ]; then
+    # a watcher that is stopping the job finishes that (its grace); otherwise it has nothing left to do
+    if [ ! -e "$Q/running/$b.preempt" ]; then kill "$WD_PID" 2>/dev/null || true; fi
+    wait "$WD_PID" 2>/dev/null || true
+    WD_PID=""
+  fi
   # timeout leads its own process group (its PID): anything still in it was left behind by the job. At the window's
   # end the grace counts from the deadline, so the whole overrun stays within NQ_KILL_AFTER_S.
   if kill -0 -- "-$pid" 2>/dev/null; then
@@ -258,6 +412,8 @@ run_job() {
 # its job's processes too, so nothing it started outlives it.
 on_runner_signal() {
   if [ -n "$SLEEP_PID" ]; then kill "$SLEEP_PID" 2>/dev/null || true; fi
+  if [ -n "$CHECK_PID" ]; then kill -TERM -- "-$CHECK_PID" 2>/dev/null || true; fi
+  if [ -n "$WD_PID" ]; then kill "$WD_PID" 2>/dev/null || true; fi
   if [ -n "$CUR_PID" ]; then
     log "runner stopped by a signal while $(oneline "$CUR_JOB") ran; stopping it"
     stop_group "$CUR_PID" "$NQ_KILL_AFTER_S"
@@ -268,6 +424,32 @@ on_runner_signal() {
   exit 143
 }
 
+# self_sig: what the runner was started from (its command and its settings), so a long-lived runner sees an update
+self_sig() { stat -L -c '%d:%i:%Y:%s' -- "$SELF" "$CONFIG" 2>/dev/null | tr '\n' ' ' || true; }
+
+# requeue <job> <log stamp> <seconds it ran>: put a preempted job back in the queue under its own name, so it keeps
+# its place, and log why. If the name is taken meanwhile, record the run as ended instead.
+requeue() {
+  local b=$1 s=$2 ran=$3 why
+  why=$(oneline "$(head -n 1 -- "$Q/running/$b.preempt" 2>/dev/null || true)")
+  rm -f -- "$Q/running/$b.preempt"
+  # a hard link fails if the name exists, and the job is in queue/ or running/ at every moment, so a waiter keeps on
+  if ln -T -- "$Q/running/$b.sh" "$Q/queue/$b.sh" 2>/dev/null; then
+    rm -f -- "$Q/running/$b.sh"
+    log "preempted $(oneline "$b") after $(dur "$ran"); back in the queue; busy: ${why:-?}"
+  else
+    if mv -- "$Q/running/$b.sh" "$Q/done/$b.$s.rc$JOB_RC-preempted.sh" 2>/dev/null; then
+      touch -- "$Q/done/$b.$s.rc$JOB_RC-preempted.sh"
+    fi
+    log "end $(oneline "$b") rc $JOB_RC preempted (busy: ${why:-?}; a job of the same name was queued meanwhile, so it was not put back)"
+  fi
+}
+
+# The runner. Inside the window it runs jobs until the window ends, as it always has. With an idle check set it also
+# runs them outside the window, but only once the check has passed for NQ_IDLE_SETTLE_S, and a job started there gets
+# its own deadline (start + its max runtime); the check runs while any job runs, and a busy result stops the job and
+# puts it back in the queue. Such a runner stays up: it crosses windows, restarts itself between jobs when its command
+# or settings change, and the timer starts it again a minute after it exits.
 cmd_run() {
   [ $# -eq 0 ] || die "run takes no arguments"
   ensure_dirs
@@ -281,19 +463,53 @@ cmd_run() {
     log "cannot start: $(oneline "$w") (settings: $CONFIG)"; echo "$w" >&2; exit 2
   fi
   read -r state end <<<"$w"
-  if [ "$state" != in ]; then log "outside the window ($NQ_START-$NQ_STOP); not starting"; return 0; fi
-  export NIGHT_END=$end NIGHT_QUEUE_DIR=$Q
-  log "runner up (night-queue $VERSION); jobs stop at $(when "$end")"
-  local idle=0 left s owner purpose gpu b j pick mark now nap held="" bad_hold=""
+  if [ "$state" != in ] && ! idle_on; then log "outside the window ($NQ_START-$NQ_STOP); not starting"; return 0; fi
+  export NIGHT_QUEUE_DIR=$Q
+  SELF=$(realpath -- "${BASH_SOURCE[0]}")
+  local sig
+  sig=$(self_sig)
+  if [ "$state" = in ]; then
+    log "runner up (night-queue $VERSION); jobs stop at $(when "$end")${NQ_IDLE_CHECK:+; idle check: $NQ_IDLE_CHECK}"
+  else
+    log "runner up (night-queue $VERSION) outside the window ($NQ_START-$NQ_STOP); a job starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") (idle check: $NQ_IDLE_CHECK)"
+  fi
+  local quiet=0 left s owner purpose gpu b j pick mark now held="" bad_hold="" mode="" prev_mode="" dl n_night
+  local waiting="" started
   local -a jobs
   local -A skip=()
   while :; do
     now=$(date +%s)
-    left=$(( end - now ))
     mapfile -d '' -t jobs < <(queued)
-    if [ "$left" -le "$NQ_MIN_LEFT_S" ]; then
+    if idle_on; then
+      # a runner with an idle check stays up across windows: where is it now?
+      if w=$(window "$now"); then read -r state s <<<"$w"; if [ "$state" = in ]; then end=$s; fi; fi
+      if [ "$(self_sig)" != "$sig" ]; then
+        log "its command or settings changed; the runner restarts to load them"
+        exec 9>&-
+        trap - TERM INT HUP
+        if [ -x "$SELF" ]; then exec "$SELF" run; fi
+        log "cannot restart: $SELF is gone; this runner exits"
+        exit 1
+      fi
+    fi
+    left=$(( end - now ))
+    if [ "$state" = in ] && [ "$left" -gt "$NQ_MIN_LEFT_S" ]; then
+      mode=window
+    elif idle_on; then
+      mode=idle
+    else
       log "window over; ${#jobs[@]} job(s) wait for the next window"
       break
+    fi
+    if [ "$mode" != "$prev_mode" ]; then
+      if [ "$prev_mode" = window ]; then
+        n_night=0
+        for j in "${jobs[@]}"; do if night_only "$Q/queue/$j"; then n_night=$(( n_night + 1 )); fi; done
+        log "window over; $n_night night-only job(s) wait for the next window; $(( ${#jobs[@]} - n_night )) other(s) run when the machine is idle"
+      elif [ "$prev_mode" = idle ]; then
+        log "window open; jobs stop at $(when "$end")"
+      fi
+      prev_mode=$mode quiet=0 waiting=""
     fi
     # A hold (night-queue hold) keeps jobs from starting until its time; the deadline stays where it was, and the
     # check above still applies once it ends. The hold is read again at least every NQ_POLL_S, so a release or a new
@@ -303,11 +519,9 @@ cmd_run() {
         log "held: $(hold_desc); ${#jobs[@]} job(s) queued"
         held="$HOLD_UNTIL|$HOLD_OWNER|$HOLD_REASON"
       fi
-      nap=$(( HOLD_UNTIL - now ))
-      if [ "$nap" -gt "$NQ_POLL_S" ]; then nap=$NQ_POLL_S; fi
-      sleep "$nap" & SLEEP_PID=$!
-      wait "$SLEEP_PID" || true   # a signal to the runner interrupts this wait at once
-      SLEEP_PID=""
+      s=$(( HOLD_UNTIL - now ))
+      if [ "$s" -gt "$NQ_POLL_S" ]; then s=$NQ_POLL_S; fi
+      nap "$s"
       continue
     fi
     if [ -e "$Q/hold" ] && [ -z "$HOLD_UNTIL" ] && [ -z "$bad_hold" ]; then
@@ -317,19 +531,50 @@ cmd_run() {
     if [ -n "$held" ]; then
       if [ -n "$HOLD_UNTIL" ]; then log "hold over (it ended at $(when "$HOLD_UNTIL")); jobs may start now"
       else log "hold over (released); jobs may start now"; fi
-      held="" idle=0
+      held="" quiet=0
     fi
-    pick=""
-    for j in "${jobs[@]}"; do if [ -z "${skip[$j]:-}" ]; then pick=$j; break; fi; done
+    pick="" n_night=0
+    for j in "${jobs[@]}"; do
+      if [ -n "${skip[$j]:-}" ]; then continue; fi
+      # outside the window, a job added with --night-only waits; the others keep their order
+      if [ "$mode" = idle ] && night_only "$Q/queue/$j"; then n_night=$(( n_night + 1 )); continue; fi
+      pick=$j
+      break
+    done
     if [ -z "$pick" ]; then
-      if [ "$idle" = 0 ]; then log "queue empty; looking again every ${NQ_POLL_S}s until $(when $(( end - NQ_MIN_LEFT_S )))"; idle=1; fi
-      sleep "$NQ_POLL_S" & SLEEP_PID=$!
-      wait "$SLEEP_PID" || true   # a signal to the runner interrupts this wait at once
-      SLEEP_PID=""
+      if [ "$quiet" = 0 ]; then
+        if [ "$mode" = window ]; then
+          log "queue empty; looking again every ${NQ_POLL_S}s until $(when $(( end - NQ_MIN_LEFT_S )))"
+        elif [ "$n_night" -gt 0 ]; then
+          log "nothing to run outside the window ($n_night night-only job(s) wait for it); looking again every ${NQ_POLL_S}s"
+        else
+          log "queue empty; looking again every ${NQ_POLL_S}s"
+        fi
+        quiet=1
+      fi
+      nap "$NQ_POLL_S"
       continue
     fi
-    idle=0
+    quiet=0
     b=${pick%.sh}
+    # With an idle check, a job starts only when the check passes now and has settled (see settled).
+    if idle_on; then
+      if ! idle_check; then waiting=""; nap "$NQ_IDLE_POLL_S"; continue; fi
+      now=$(date +%s)
+      if ! settled "$mode" "$now"; then
+        if [ "$waiting" != "$IDLE_SINCE" ]; then
+          log "idle since $(when "$IDLE_SINCE"); $(oneline "$b") starts at $(when $(( IDLE_SINCE + NQ_IDLE_SETTLE_S ))) if it stays idle"
+          waiting=$IDLE_SINCE
+        fi
+        nap "$NQ_IDLE_POLL_S"
+        continue
+      fi
+      waiting=""
+      # the check may have taken a while: start nothing with too little of the window left
+      if [ "$mode" = window ] && [ $(( end - now )) -le "$NQ_MIN_LEFT_S" ]; then continue; fi
+    fi
+    if [ "$mode" = window ]; then dl=$end; else dl=$(( now + $(max_runtime "$Q/queue/$pick") )); fi
+    left=$(( dl - now ))
     ensure_dirs
     if ! mv "$Q/queue/$b.sh" "$Q/running/$b.sh" 2>/dev/null; then
       # gone (cancelled) between listing and moving: nothing to do. Still there: skip it, or the loop would spin.
@@ -345,16 +590,20 @@ cmd_run() {
     if command -v nvidia-smi >/dev/null 2>&1; then
       gpu="; GPU memory used, total: $(timeout 10 nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
     fi
-    log "start $(oneline "$b") (owner: ${owner:-?}; purpose: ${purpose:-?}; ${left}s left$gpu)"
+    log "start $(oneline "$b") (owner: ${owner:-?}; purpose: ${purpose:-?}; ${left}s left${NQ_IDLE_CHECK:+; $mode mode}$gpu)"
     s=$(stamp)
-    run_job "$b" "$left" "$Q/logs/$b.$s.log" "$end"
+    started=$(date +%s)
+    run_job "$b" "$left" "$Q/logs/$b.$s.log" "$dl" "$mode"
     mark=""
     if [ -e "$Q/running/$b.cancel" ]; then
       mark="cancelled"
-    elif { [ "$JOB_RC" = 124 ] || [ "$JOB_RC" = 137 ]; } && [ "$(date +%s)" -ge $(( end - 1 )) ]; then
-      mark="at-window-end"
+    elif [ -e "$Q/running/$b.preempt" ]; then
+      requeue "$b" "$s" $(( $(date +%s) - started ))
+      continue
+    elif { [ "$JOB_RC" = 124 ] || [ "$JOB_RC" = 137 ]; } && [ "$(date +%s)" -ge $(( dl - 1 )) ]; then
+      if [ "$mode" = window ]; then mark="at-window-end"; else mark="at-max-runtime"; fi
     fi
-    rm -f -- "$Q/running/$b.cancel"
+    rm -f -- "$Q/running/$b.cancel" "$Q/running/$b.preempt"
     if mv -- "$Q/running/$b.sh" "$Q/done/$b.$s.rc$JOB_RC${mark:+-$mark}.sh" 2>/dev/null; then
       touch -- "$Q/done/$b.$s.rc$JOB_RC${mark:+-$mark}.sh"
     else
@@ -365,10 +614,12 @@ cmd_run() {
 }
 
 cmd_add() {
-  local script="" name="" prio=50 owner="${NIGHT_QUEUE_OWNER:-}" purpose="" needs=""
+  local script="" name="" prio=50 owner="${NIGHT_QUEUE_OWNER:-}" purpose="" needs="" maxrt="" night=0
   while [ $# -gt 0 ]; do
     case $1 in
       --name) [ $# -ge 2 ] || die "add: --name needs a value"; name=$2; shift 2 ;;
+      --max-runtime) [ $# -ge 2 ] || die "add: --max-runtime needs a duration (e.g. 2h)"; maxrt=$2; shift 2 ;;
+      --night-only) night=1; shift ;;
       --priority) [ $# -ge 2 ] || die "add: --priority needs a value"; prio=$2; shift 2 ;;
       --owner) [ $# -ge 2 ] || die "add: --owner needs a value"; owner=$2; shift 2 ;;
       --purpose) [ $# -ge 2 ] || die "add: --purpose needs a value"; purpose=$2; shift 2 ;;
@@ -392,6 +643,10 @@ cmd_add() {
     die "add: say what it is for: --purpose '<one line>'$hint"
   fi
   [[ $prio =~ ^[0-9]{2}$ ]] || die "add: --priority is two digits, 00 (runs first) to 99 (runs last)"
+  local mr=$NQ_MAX_RUNTIME_S
+  if [ -n "$maxrt" ]; then
+    mr=$(secs "$maxrt") && [ "$mr" -ge 1 ] || die "add: --max-runtime is a duration like 90m, 2h or 1h30m, not '$maxrt'"
+  fi
   if [ -s "$script" ] && ! tr -d '\000' < "$script" | cmp -s - "$script"; then die "add: $script is a binary file; queue a script that runs it"; fi
   local first shebang body_from
   first=$(head -n 1 -- "$script")
@@ -412,6 +667,8 @@ cmd_add() {
   {
     printf '%s\n# owner: %s\n# purpose: %s\n' "$shebang" "$owner" "$purpose"
     if [ -n "$needs" ]; then printf '# needs: %s\n' "$needs"; fi
+    if [ -n "$maxrt" ]; then printf '# max-runtime: %s\n' "$mr"; fi
+    if [ "$night" = 1 ]; then printf '# night-only: yes\n'; fi
     printf '# queued: %s from %s\n' "$(date -Is)" "$(realpath -- "$script")"
     tail -n "+$body_from" -- "$script"
   } > "$tmp"
@@ -422,12 +679,17 @@ cmd_add() {
   log "queued $job (owner: $owner; purpose: $purpose)"
   echo "queued $job"
   if [ -n "$NQ_POLICY" ]; then echo "this machine's policy: $NQ_POLICY"; fi
-  if [ "$state" = out ]; then
-    echo "it runs in the next window, from $(when "$t")"
-  elif [ $(( t - $(date +%s) )) -le "$NQ_MIN_LEFT_S" ]; then
+  local now
+  now=$(date +%s)
+  if idle_on && [ "$night" = 0 ] && { [ "$state" = out ] || [ $(( t - now )) -le "$NQ_MIN_LEFT_S" ]; }; then
+    echo "outside the window it starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") and the jobs ahead of it are done; it then gets $(span "$mr") (\$NIGHT_END = its start + $(span "$mr"), \$NIGHT_QUEUE_MODE=idle), and it stops and goes back in the queue if the machine gets busy"
+    if ! runner_up; then echo "no runner is up: start one with 'systemctl --user start --no-block $UNIT.service'"; fi
+  elif [ "$state" = out ]; then
+    echo "it runs in the next window, from $(when "$t")${NQ_IDLE_CHECK:+ (--night-only: never when the machine is merely idle)}"
+  elif [ $(( t - now )) -le "$NQ_MIN_LEFT_S" ]; then
     echo "this window is nearly over; it runs in the next one"
   elif runner_up; then
-    echo "the runner is up; it starts once the jobs ahead of it finish"
+    echo "the runner is up; it starts once the jobs ahead of it finish${NQ_IDLE_CHECK:+ and the idle check passes}"
   else
     echo "inside the window, but no runner is up: start one with 'systemctl --user start --no-block $UNIT.service'"
   fi
@@ -435,7 +697,7 @@ cmd_add() {
   echo "to be woken when it ends, run this in the background: night-queue wait $job"
 }
 
-# last_end <job> < runner.log: "<rc> [at-window-end]" of that job's last end line
+# last_end <job> < runner.log: "<rc> [at-window-end|at-max-runtime|cancelled|preempted]" of that job's last end line
 last_end() { awk -v n="$1" '$2 == "end" && $3 == n && $4 == "rc" { rc = $5; why = $6 } END { if (rc != "") print rc, why }'; }
 rc_meaning() {
   case "$1 ${2:-}" in
@@ -444,15 +706,30 @@ rc_meaning() {
     *" cancelled") echo "cancelled (night-queue cancel)" ;;
     "124 at-window-end") echo "stopped at the window's end" ;;
     "137 at-window-end") echo "killed: it did not stop after TERM at the window's end" ;;
+    "124 at-max-runtime") echo "stopped at its max runtime (add --max-runtime; it had started outside the window)" ;;
+    "137 at-max-runtime") echo "killed: it did not stop after TERM at its max runtime" ;;
+    *" preempted") echo "stopped because the machine got busy, and not put back: a job of the same name was queued meanwhile" ;;
     "124 "*) echo "exit 124, before the window's end (a timeout inside the job?)" ;;
     "137 "*) echo "killed by SIGKILL before the window's end (often the memory cap or the kernel's OOM killer)" ;;
     *) if [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -gt 128 ]; then echo "killed by signal $(( $1 - 128 ))"; else echo "failed"; fi ;;
   esac
 }
+# preempts <job> < runner.log: "<count> TAB <HH:MM reason; ...>" for the times the job was preempted since it was
+# last queued (each preemption put it back; its log of that run is kept)
+preempts() {
+  awk -v n="$1" '$2 == "queued" && $3 == n { c = 0; r = "" }
+    $2 == "preempted" && $3 == n { c++; i = index($0, "; busy: "); why = i ? substr($0, i + 8) : "?"
+      r = r (r == "" ? "" : "; ") substr($1, 12, 5) " (" substr(why, 1, 160) ")" }
+    END { if (c) print c "\t" r }'
+}
 report() {
-  local log
+  local log p
   log=$(newest "$Q/logs" "$1.*.log")
   echo "night-queue job $1 ended rc $2 ($(rc_meaning "$2" "${3:-}")); log: ${log:+$Q/logs/$log}"
+  p=$(preempts "$1" < "$Q/runner.log" 2>/dev/null || true)
+  if [ -n "$p" ]; then
+    echo "preempted ${p%%$'\t'*} time(s) before this run, when the machine got busy: ${p#*$'\t'} (each stopped run has its own log in $Q/logs)"
+  fi
   if [ -n "$log" ]; then echo "--- last 25 lines"; tail -n 25 "$Q/logs/$log"; fi
   exit 0
 }
@@ -499,7 +776,9 @@ cmd_wait() {
       echo "$PROG: $n left the queue without running (was it removed?)" >&2
       exit 4
     fi
-    if [ -e "$Q/queue/$n.sh" ] && tail -n +"$((from + 1))" "$L" | awk '$2 == "window" && $3 == "over;" { f = 1 } END { exit !f }'; then
+    # a job that may run while the machine is idle doesn't wait for the next window: it can start before then
+    if [ -e "$Q/queue/$n.sh" ] && ! idle_eligible "$Q/queue/$n.sh" \
+        && tail -n +"$((from + 1))" "$L" | awk '$2 == "window" && $3 == "over;" { f = 1 } END { exit !f }'; then
       echo "night-queue job $n did not run in this window; it stays queued for the next one"
       exit 3
     fi
@@ -654,6 +933,35 @@ cmd_status() {
   echo "queue:   $Q"
   if [ "$state" = in ]; then echo "window:  $NQ_START-$NQ_STOP, open now; jobs stop $(when "$t")"
   else echo "window:  $NQ_START-$NQ_STOP, closed; opens $(when "$t")"; fi
+  local now line ago
+  now=$(date +%s)
+  if [ "$state" = in ] && [ $(( t - now )) -gt "$NQ_MIN_LEFT_S" ]; then
+    echo "mode:    window: jobs start${NQ_IDLE_CHECK:+ while the idle check passes} and stop at its end"
+  elif idle_on; then
+    echo "mode:    idle: outside the window, a job starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S"), and goes back in the queue if it fails"
+  else
+    echo "mode:    off: no idle check is set, so jobs run only inside the window"
+  fi
+  if idle_on; then
+    echo "idle:    check: $NQ_IDLE_CHECK (every $(span "$NQ_IDLE_POLL_S") while a job waits or runs; settle $(span "$NQ_IDLE_SETTLE_S"); jobs started outside the window get $(span "$NQ_MAX_RUNTIME_S") unless added with --max-runtime)"
+    if read_idle; then
+      ago=$(( now - ID_CHECKED ))
+      line="last check $(when "$ID_CHECKED") ($(span $(( ago < 0 ? 0 : ago ))) ago): $ID_RESULT${ID_REASON:+ ($ID_REASON)}"
+      if [ "$ID_RESULT" = busy ]; then
+        line="$line; busy since $(when "$ID_SINCE")"
+      elif [ $(( ID_CHECKED - ID_SINCE )) -ge "$NQ_IDLE_SETTLE_S" ]; then
+        line="$line; idle since $(when "$ID_SINCE"), settled"
+      else
+        line="$line; idle for $(span $(( ID_CHECKED - ID_SINCE ))) of $(span "$NQ_IDLE_SETTLE_S"): settled at $(when $(( ID_SINCE + NQ_IDLE_SETTLE_S ))) if it stays idle"
+      fi
+      if [ "$ago" -gt $(( 2 * NQ_IDLE_POLL_S + NQ_IDLE_TIMEOUT_S + 5 )) ]; then
+        line="$line; that is old: the runner checks only while a job waits or runs"
+      fi
+      echo "         $line"
+    else
+      echo "         no check has run yet (the runner checks only while a job waits or runs)"
+    fi
+  fi
   [ -z "$NQ_POLICY" ] || echo "policy:  $NQ_POLICY"
   if [ -f "$SYSTEMD_DIR/$UNIT.timer" ]; then
     echo "timer:   $(systemctl --user is-enabled "$UNIT.timer" 2>/dev/null || echo unknown); runner $(runner_up && echo up || echo not running)"
@@ -667,15 +975,21 @@ cmd_status() {
   fi
   for f in "$Q"/running/*.sh; do [ -e "$f" ] && echo "running: $(basename "$f" .sh) (owner: $(header owner "$f"); purpose: $(header purpose "$f"))"; done
   while IFS= read -r -d '' f; do
-    echo "queued:  $(oneline "${f%.sh}") (owner: $(header owner "$Q/queue/$f"); purpose: $(header purpose "$Q/queue/$f"))"
+    line=""
+    if night_only "$Q/queue/$f"; then line=" [night-only]"; fi
+    echo "queued:  $(oneline "${f%.sh}") (owner: $(header owner "$Q/queue/$f"); purpose: $(header purpose "$Q/queue/$f"))$line"
   done < <(queued)
   if [ -s "$Q/runner.log" ]; then echo "--- runner.log (last 10)"; tail -n 10 "$Q/runner.log"; fi
 }
 
 cmd_install() {
   local enable=1 start=$NQ_START stop=$NQ_STOP dir=$NQ_DIR policy=$NQ_POLICY mem=$NQ_MEMORY_MAX nice=$NQ_NICE
+  local check=$NQ_IDLE_CHECK settle=$NQ_IDLE_SETTLE_S
   while [ $# -gt 0 ]; do
     case $1 in
+      --idle-check) [ $# -ge 2 ] || die "install: --idle-check needs a command ('' removes it)"; check=$2; shift 2 ;;
+      --idle-settle) [ $# -ge 2 ] || die "install: --idle-settle needs a duration (e.g. 15m)"
+        settle=$(secs "$2") || die "install: --idle-settle is a duration like 15m or 900, not '$2'"; shift 2 ;;
       --start) [ $# -ge 2 ] || die "install: --start needs HH:MM"; start=$2; shift 2 ;;
       --stop) [ $# -ge 2 ] || die "install: --stop needs HH:MM"; stop=$2; shift 2 ;;
       --dir) [ $# -ge 2 ] || die "install: --dir needs a directory"; dir=$2; shift 2 ;;
@@ -686,56 +1000,77 @@ cmd_install() {
       *) die "install: unknown option $1" ;;
     esac
   done
-  NQ_START=$start NQ_STOP=$stop NQ_NICE=$nice
+  NQ_START=$start NQ_STOP=$stop NQ_NICE=$nice NQ_IDLE_CHECK=$check NQ_IDLE_SETTLE_S=$settle
   check_settings
   [[ -z $mem || $mem =~ ^[0-9]+[KMGT]?$ ]] || die "install: --memory-max is a size like 40G"
   [[ $policy != *[$'\n\r']* ]] || die "install: --policy is one line"
+  if idle_on; then
+    # try it once, so a check that can't run is caught now rather than holding every job back
+    run_check
+    if [ "$CHECK_RC" = 126 ] || [ "$CHECK_RC" = 127 ]; then die "install: $CHECK_REASON; fix --idle-check '$check'"; fi
+    if [ "$CHECK_RC" = 0 ]; then echo "idle check: idle now (${CHECK_REASON:-no reason given})"
+    else echo "idle check: busy now ($CHECK_REASON)"; fi
+  fi
   local s e
   s=$(tod "$start"); e=$(tod "$stop")
   dir=$(realpath -m -- "$dir")
   mkdir -p "$(dirname -- "$CONFIG")" "$dir" "$BIN_DIR" "$SYSTEMD_DIR"
   {
     echo "# night-queue settings, written by 'night-queue install' (run it again to change them; it keeps the rest,"
-    echo "# including hand edits to the last three: NQ_POLL_S, NQ_MIN_LEFT_S and NQ_KILL_AFTER_S, all in seconds)"
+    echo "# including hand edits to the ones after NQ_IDLE_SETTLE_S, all in seconds)"
     printf 'NQ_DIR=%q\nNQ_START=%q\nNQ_STOP=%q\nNQ_POLICY=%q\nNQ_MEMORY_MAX=%q\nNQ_NICE=%q\n' \
       "$dir" "$start" "$stop" "$policy" "$mem" "$nice"
+    printf 'NQ_IDLE_CHECK=%q\nNQ_IDLE_SETTLE_S=%q\n' "$check" "$settle"
     printf 'NQ_POLL_S=%q\nNQ_MIN_LEFT_S=%q\nNQ_KILL_AFTER_S=%q\n' "$NQ_POLL_S" "$NQ_MIN_LEFT_S" "$NQ_KILL_AFTER_S"
+    printf 'NQ_IDLE_POLL_S=%q\nNQ_IDLE_TIMEOUT_S=%q\nNQ_MAX_RUNTIME_S=%q\n' "$NQ_IDLE_POLL_S" "$NQ_IDLE_TIMEOUT_S" \
+      "$NQ_MAX_RUNTIME_S"
   } > "$CONFIG"
   local src dst
   src=$(realpath -- "${BASH_SOURCE[0]}")
   dst="$BIN_DIR/night-queue"
   if [ "$src" != "$(realpath -m -- "$dst")" ]; then cp -- "$src" "$dst.new" && chmod 0755 "$dst.new" && mv -- "$dst.new" "$dst"; fi
-  # the runner ends itself at the stop time; this is only a backstop, with an hour for a DST night and 15 min spare
-  local span=$(( (e - s + 86400) % 86400 + 3600 + 900 )) esc_path=${PATH//%/%%}
+  # Without an idle check the runner ends itself at the stop time; the timeout is only a backstop, with an hour for a
+  # DST night and 15 min spare. With one, the runner stays up (it runs jobs whenever the machine is idle).
+  local limit=$(( (e - s + 86400) % 86400 + 3600 + 900 ))s esc_path=${PATH//%/%%} what="$start-$stop"
+  if idle_on; then limit=infinity what="$start-$stop and whenever the machine is idle"; fi
   {
     echo "[Unit]"
-    echo "Description=night-queue runner: queued jobs one at a time, $start-$stop (night-queue status)"
+    echo "Description=night-queue runner: queued jobs one at a time, $what (night-queue status)"
     echo "[Service]"
     echo "Type=oneshot"
     echo "ExecStart=\"${dst//%/%%}\" run"
     echo "Environment=\"NIGHT_QUEUE_CONFIG=${CONFIG//%/%%}\""
     echo "Environment=\"PATH=$esc_path\""
-    echo "TimeoutStartSec=${span}s"
+    echo "TimeoutStartSec=$limit"
     echo "Nice=$nice"
     if [ -n "$mem" ]; then echo "MemoryMax=$mem"; fi
   } > "$SYSTEMD_DIR/$UNIT.service"
   {
     echo "[Unit]"
-    echo "Description=Start the night-queue runner at $start, and after boot (it does nothing outside the window)"
+    if idle_on; then
+      echo "Description=Start the night-queue runner after boot, at $start, and a minute after it stops for any reason"
+    else
+      echo "Description=Start the night-queue runner at $start, and after boot (it does nothing outside the window)"
+    fi
     echo "[Timer]"
     echo "OnCalendar=*-*-* $start"
     echo "OnStartupSec=2min"
+    # with an idle check the runner is meant to be up all the time: this starts it again after a crash, a kill or a
+    # restart that failed
+    if idle_on; then echo "OnUnitInactiveSec=1min"; fi
     echo "Persistent=true"
     echo "AccuracySec=1s"
     echo "[Install]"
     echo "WantedBy=timers.target"
   } > "$SYSTEMD_DIR/$UNIT.timer"
-  echo "settings: $CONFIG (queue $dir; window $start-$stop${policy:+; policy: $policy}${mem:+; MemoryMax $mem})"
+  echo "settings: $CONFIG (queue $dir; window $start-$stop${policy:+; policy: $policy}${mem:+; MemoryMax $mem}${check:+; idle check: $check, settle $(span "$settle")})"
   echo "command:  $dst"
   echo "units:    $SYSTEMD_DIR/$UNIT.service, $UNIT.timer"
   if [ "$enable" = 1 ]; then
     systemctl --user daemon-reload
     systemctl --user enable --now "$UNIT.timer"
+    # with an idle check, start the runner now (a runner already up restarts itself to load the new settings)
+    if idle_on; then systemctl --user start --no-block "$UNIT.service"; fi
     systemctl --user list-timers "$UNIT.timer" --no-pager 2>/dev/null | sed -n 2p || true
     if command -v loginctl >/dev/null 2>&1 && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" = no ]; then
       echo "warning: lingering is off for $(id -un), so user timers stop when you log out; an admin can run 'loginctl enable-linger $(id -un)'" >&2
@@ -752,6 +1087,9 @@ cmd_uninstall() {
   rm -f -- "$SYSTEMD_DIR/$UNIT.timer" "$SYSTEMD_DIR/$UNIT.service"
   systemctl --user daemon-reload 2>/dev/null || true
   echo "removed the timer and service; a runner that is running finishes its window"
+  if idle_on && runner_up; then
+    echo "with the idle check set, the runner stays up: 'systemctl --user stop $UNIT.service' stops it, and the job it runs (recorded lost)"
+  fi
   echo "kept: $CONFIG, $BIN_DIR/night-queue and the queue in $Q"
 }
 
