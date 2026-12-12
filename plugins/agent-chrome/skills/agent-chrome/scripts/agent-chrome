@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# agent-chrome: an always-on Chrome on a Linux machine for the agents that run there, which you can open from your own
+# computer to sign in to the sites you want them to have. Part of https://github.com/blobspire/agent-skills (MIT).
+#
+# On your own computer (macOS or Linux; bash 3.2+ and ssh):
+#   agent-chrome view <ssh-host> [URL]    open that machine's Chrome in a viewer, through an SSH tunnel (at URL)
+#   agent-chrome close <ssh-host>         close the tunnel
+# On the machine with the agents (Linux, a systemd user session, TigerVNC, openbox, Chrome):
+#   agent-chrome install [--display N] [--geometry WxH] [--profile DIR] [--browser CMD]
+#   agent-chrome status                   what is running; exit 1 if something isn't
+#   agent-chrome open <URL>               open a page there, for the person to find when they view it
+#   agent-chrome screenshot <file.png>    what the display shows now
+#   agent-chrome restart                  restart the display and Chrome (sign-ins are kept)
+#   agent-chrome pin <deviceId>           the Claude in Chrome browser id that `guard` lets sessions select
+#   agent-chrome guard                    a Claude Code PreToolUse hook: keeps sessions off your other browsers
+#   agent-chrome uninstall                remove the services (the profile, with its sign-ins, stays)
+#   agent-chrome version
+set -euo pipefail
+umask 077
+VERSION=1.0.0
+PROG=agent-chrome
+NAME="${AGENT_CHROME_NAME:-agent-chrome}"     # the services, settings and data are named after this
+[[ $NAME =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "$PROG: AGENT_CHROME_NAME must be lowercase words and hyphens" >&2; exit 2; }
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$NAME"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/$NAME"
+SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+BIN_DIR="${AGENT_CHROME_BIN_DIR:-$HOME/.local/bin}"
+RUN_DIR="$HOME/.cache/$NAME"                  # the viewer's tunnels (on your own computer)
+# The command on the other machine; unquoted there, so ~ is that machine's home.
+REMOTE="${AGENT_CHROME_REMOTE:-~/.local/bin/agent-chrome}"
+MARK="# Written by agent-chrome install; run it again to change this file."
+EXTENSION_ID=fcoeoabgfenejglbffodgkkbkcdhcgfn  # Claude in Chrome
+
+# Settings. `install` writes them all to $CONFIG_DIR/config; these are the defaults.
+AC_DISPLAY=20                  # X display :20, VNC on 127.0.0.1:5920
+AC_GEOMETRY=1920x1080
+AC_PROFILE="$DATA_DIR/profile" # Chrome's user data: the sign-ins live here
+AC_BROWSER=""
+AC_DEVICE=""                   # set by `pin`
+if [ -f "$CONFIG_DIR/config" ]; then
+  # shellcheck disable=SC1091
+  . "$CONFIG_DIR/config"
+fi
+
+die() { echo "$PROG: $*" >&2; exit 2; }
+usage() { sed -n '2,/^set -euo/{/^#/s/^# \{0,1\}//p;}' "$0"; }
+port() { echo $((5900 + AC_DISPLAY)); }
+need_install() { [ -f "$CONFIG_DIR/config" ] || die "not installed on this machine (see: $PROG install)"; }
+check_url() {
+  [[ $1 =~ ^https?://[^[:space:][:cntrl:]]+$ ]] || die "not an http(s) address: '$1'"
+}
+user_systemctl() {
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  systemctl --user "$@"
+}
+
+save_config() {
+  mkdir -p "$CONFIG_DIR"
+  local v tmp="$CONFIG_DIR/config.new.$$"
+  for v in AC_DISPLAY AC_GEOMETRY AC_PROFILE AC_BROWSER AC_DEVICE; do
+    printf '%s=%q\n' "$v" "${!v}"
+  done > "$tmp"
+  mv "$tmp" "$CONFIG_DIR/config"
+}
+
+# ---- on the machine with the agents ----------------------------------------------------------------------------------
+
+# One argument of an ExecStart line: quoted, with systemd's own special characters escaped.
+unit_arg() {
+  local s=$1
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//%/%%}; s=${s//\$/\$\$}
+  printf '"%s"' "$s"
+}
+
+write_unit() { # write_unit <file>, the content on stdin; notes in CHANGED whether anything changed
+  local f="$SYSTEMD_DIR/$1" new
+  new="$MARK"$'\n'"$(cat)"
+  if [ -f "$f" ] && [ "$(cat "$f")" = "$new" ]; then return 0; fi
+  printf '%s\n' "$new" > "$f"
+  CHANGED=1
+}
+
+units() { echo "$NAME-display.service $NAME-wm.service $NAME.service $NAME-updated.path $NAME-updated.service"; }
+
+cmd_install() {
+  local u missing="" watch d
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --display|--geometry|--profile|--browser) [ $# -ge 2 ] || die "$1 needs a value" ;;
+    esac
+    case $1 in
+      --display) AC_DISPLAY=$2; shift 2 ;;
+      --geometry) AC_GEOMETRY=$2; shift 2 ;;
+      --profile) AC_PROFILE=$2; shift 2 ;;
+      --browser) AC_BROWSER=$2; shift 2 ;;
+      *) die "install: unknown option '$1'" ;;
+    esac
+  done
+  [ "$(uname -s)" = Linux ] || die "install runs on the Linux machine with the agents; here, use: $PROG view <ssh-host>"
+  [ "$(id -u)" != 0 ] || die "install as the user the agents run as, not root"
+  [[ $AC_DISPLAY =~ ^[1-9][0-9]?$ ]] || die "--display must be 1 to 99"
+  [[ $AC_GEOMETRY =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || die "--geometry must look like 1920x1080"
+  [[ $AC_PROFILE = /* ]] || die "--profile must be an absolute path"
+  if [ -z "$AC_BROWSER" ]; then
+    for d in google-chrome google-chrome-stable; do
+      if command -v "$d" >/dev/null; then AC_BROWSER=$(command -v "$d"); break; fi
+    done
+    [ -n "$AC_BROWSER" ] || missing="$missing google-chrome"
+  else
+    d=$(command -v "$AC_BROWSER") || die "--browser: no such command: $AC_BROWSER"
+    AC_BROWSER=$d
+  fi
+  for d in Xvnc vncpasswd openbox xauth mcookie systemctl; do command -v "$d" >/dev/null || missing="$missing $d"; done
+  if [ -n "$missing" ]; then
+    die "missing:$missing
+On Ubuntu or Debian, these come from:  sudo apt install tigervnc-standalone-server tigervnc-tools openbox xauth
+Chrome: https://www.google.com/chrome/ (its package adds Google's apt source, which keeps it updated)"
+  fi
+  user_systemctl show-environment >/dev/null 2>&1 || die "no systemd user session for $(id -un) here"
+  for u in $(units); do
+    if [ -f "$SYSTEMD_DIR/$u" ] && ! head -1 "$SYSTEMD_DIR/$u" | grep -qF "$MARK"; then
+      die "$SYSTEMD_DIR/$u exists and isn't from $PROG; move it away first, or set AGENT_CHROME_NAME to another name"
+    fi
+  done
+  if [ -S "/tmp/.X11-unix/X$AC_DISPLAY" ] && ! { user_systemctl is-active --quiet "$NAME-display.service" &&
+      grep -qF " :$AC_DISPLAY " "$SYSTEMD_DIR/$NAME-display.service"; }; then
+    die "display :$AC_DISPLAY is in use; pick another with --display"
+  fi
+
+  mkdir -p "$SYSTEMD_DIR" "$DATA_DIR" "$AC_PROFILE" "$BIN_DIR"
+  chmod 700 "$DATA_DIR" "$AC_PROFILE"
+  CHANGED=0
+  if ! [ -s "$DATA_DIR/password" ]; then
+    # VNC passwords are 8 characters at most. 47 random bits, and the port is only on 127.0.0.1.
+    (set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8) > "$DATA_DIR/password"
+    CHANGED=1
+  fi
+  vncpasswd -f < "$DATA_DIR/password" > "$DATA_DIR/vncpasswd"
+  if ! [ -s "$DATA_DIR/Xauthority" ] || ! xauth -f "$DATA_DIR/Xauthority" list 2>/dev/null | grep -q ":$AC_DISPLAY "; then
+    # A cookie, so other users of the machine can't draw on or read this display. The family is set to "any host"
+    # (ffff), so the cookie still works if the machine is renamed.
+    : > "$DATA_DIR/Xauthority"
+    : > "$DATA_DIR/Xauthority.tmp"
+    xauth -q -f "$DATA_DIR/Xauthority.tmp" add ":$AC_DISPLAY" . "$(mcookie)"
+    xauth -f "$DATA_DIR/Xauthority.tmp" nlist | sed 's/^..../ffff/' | xauth -q -f "$DATA_DIR/Xauthority" nmerge -
+    rm -f "${DATA_DIR:?}/Xauthority.tmp"
+    CHANGED=1
+  fi
+
+  write_unit "$NAME-display.service" <<UNIT
+[Unit]
+Description=Agent Chrome: display :$AC_DISPLAY (VNC on 127.0.0.1:$(port) only)
+
+[Service]
+ExecStart=$(unit_arg "$(command -v Xvnc)") :$AC_DISPLAY -geometry $AC_GEOMETRY -depth 24 -rfbport $(port) -interface 127.0.0.1 -localhost -SecurityTypes VncAuth -PasswordFile $(unit_arg "$DATA_DIR/vncpasswd") -auth $(unit_arg "$DATA_DIR/Xauthority") -AlwaysShared -nolisten tcp -desktop $(unit_arg "$NAME")
+ExecStartPost=/usr/bin/timeout 15 /bin/sh -c "until [ -S /tmp/.X11-unix/X$AC_DISPLAY ]; do sleep 0.1; done"
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+UNIT
+  write_unit "$NAME-wm.service" <<UNIT
+[Unit]
+Description=Agent Chrome: window manager
+Requires=$NAME-display.service
+After=$NAME-display.service
+PartOf=$NAME-display.service
+
+[Service]
+Environment=DISPLAY=:$AC_DISPLAY
+Environment=$(unit_arg "XAUTHORITY=$DATA_DIR/Xauthority")
+ExecStart=$(unit_arg "$(command -v openbox)")
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=$NAME-display.service
+UNIT
+  # --password-store=basic: a session with no desktop login has no unlocked keyring to hold Chrome's key.
+  write_unit "$NAME.service" <<UNIT
+[Unit]
+Description=Agent Chrome: the browser
+Requires=$NAME-display.service
+Wants=$NAME-wm.service
+After=$NAME-display.service $NAME-wm.service
+
+[Service]
+Environment=DISPLAY=:$AC_DISPLAY
+Environment=$(unit_arg "XAUTHORITY=$DATA_DIR/Xauthority")
+ExecStart=$(unit_arg "$AC_BROWSER") $(unit_arg "--user-data-dir=$AC_PROFILE") --password-store=basic --no-first-run --no-default-browser-check --start-maximized --hide-crash-restore-bubble
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
+UNIT
+  # A package update replaces Chrome's files under the running browser, so restart it onto the new version.
+  watch=$(readlink -f "$AC_BROWSER")
+  if [ -f "$(dirname "$watch")/chrome" ]; then watch="$(dirname "$watch")/chrome"; fi
+  write_unit "$NAME-updated.path" <<UNIT
+[Unit]
+Description=Agent Chrome: watch for browser updates
+
+[Path]
+PathChanged=${watch//%/%%}
+
+[Install]
+WantedBy=default.target
+UNIT
+  write_unit "$NAME-updated.service" <<UNIT
+[Unit]
+Description=Agent Chrome: restart after a browser update
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 90
+ExecStart=$(command -v systemctl) --user restart $NAME.service
+UNIT
+
+  save_config
+  if ! [ "$0" -ef "$BIN_DIR/$PROG" ]; then
+    cp "$0" "$BIN_DIR/$PROG.new.$$"
+    chmod 755 "$BIN_DIR/$PROG.new.$$"
+    mv "$BIN_DIR/$PROG.new.$$" "$BIN_DIR/$PROG"
+  fi
+  user_systemctl daemon-reload
+  user_systemctl enable --quiet "$NAME-display.service" "$NAME-wm.service" "$NAME.service" "$NAME-updated.path"
+  if [ "$CHANGED" = 1 ]; then cmd_restart; else user_systemctl start "$NAME.service"; fi
+  user_systemctl restart "$NAME-updated.path"
+  if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+    echo "$PROG: lingering is off, so Chrome stops when you log out and doesn't start at boot. Turn it on with:" >&2
+    echo "  sudo loginctl enable-linger $(id -un)" >&2
+  fi
+  cmd_status
+}
+
+cmd_restart() {
+  need_install
+  user_systemctl restart "$NAME-display.service"
+  user_systemctl restart "$NAME.service"
+}
+
+cmd_status() {
+  need_install
+  local u bad=0 state ext
+  for u in "$NAME-display.service" "$NAME-wm.service" "$NAME.service" "$NAME-updated.path"; do
+    state=$(user_systemctl is-active "$u" || true)
+    [ "$state" = active ] || bad=1
+    printf '%-28s %s\n' "$u" "${state:-unknown}"
+  done
+  ext="not installed (add it from the Chrome Web Store, in the viewer)"
+  if compgen -G "$AC_PROFILE/*/Extensions/$EXTENSION_ID" >/dev/null; then ext="installed"; fi
+  echo "display     :$AC_DISPLAY, $AC_GEOMETRY; VNC on 127.0.0.1:$(port)"
+  echo "profile     $AC_PROFILE"
+  echo "extension   $ext"
+  echo "pinned      ${AC_DEVICE:-none (see: $PROG pin)}"
+  return "$bad"
+}
+
+on_display() { DISPLAY=":$AC_DISPLAY" XAUTHORITY="$DATA_DIR/Xauthority" "$@"; }
+
+cmd_open() {
+  need_install
+  [ $# -eq 1 ] || die "usage: $PROG open <URL>"
+  check_url "$1"
+  user_systemctl is-active --quiet "$NAME.service" || die "Chrome isn't running (see: $PROG status)"
+  # With the same profile, this hands the address to the running Chrome and exits.
+  on_display timeout 20 "$AC_BROWSER" "--user-data-dir=$AC_PROFILE" --password-store=basic "$1" >/dev/null 2>&1 ||
+    die "Chrome didn't take the address"
+}
+
+cmd_screenshot() {
+  need_install
+  [ $# -eq 1 ] || die "usage: $PROG screenshot <file.png>"
+  command -v import >/dev/null || die "needs ImageMagick (sudo apt install imagemagick)"
+  on_display import -window root "png:$1"
+}
+
+cmd_pin() {
+  need_install
+  [ $# -eq 1 ] || die "usage: $PROG pin <deviceId>"
+  [[ $1 =~ ^[A-Za-z0-9-]{8,64}$ ]] || die "not a deviceId (list_connected_browsers shows them): '$1'"
+  AC_DEVICE=$1
+  save_config
+  echo "pinned $1"
+}
+
+# Claude in Chrome reaches a browser through your Claude account, not through this machine: any session can drive any
+# Chrome whose extension is signed in to the account. Exit 2 blocks the tool call and shows Claude the message.
+cmd_guard() {
+  local input tool id='"deviceId"[[:space:]]*:[[:space:]]*"([^"]*)"'
+  input=$(cat)
+  deny() { echo "$PROG guard: $*" >&2; exit 2; }
+  [ -f "$CONFIG_DIR/config" ] || deny "agent-chrome isn't installed here, so browser tools are blocked."
+  [[ $input =~ \"tool_name\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]] || deny "no tool name in the hook's input."
+  tool=${BASH_REMATCH[1]}
+  user_systemctl is-active --quiet "$NAME.service" || deny "this machine's Chrome isn't running, and the session" \
+    "would fall back to another computer's browser. Run: $PROG restart; wait 10 s; try again. If it still fails," \
+    "tell the user."
+  case $tool in
+    *__switch_browser) deny "switching browsers is blocked: sessions here use this machine's Chrome only." ;;
+    *__select_browser)
+      [ -n "$AC_DEVICE" ] || deny "no browser is pinned. Ask the user which deviceId is this machine's, then run:" \
+        "$PROG pin <deviceId>"
+      if ! [[ $input =~ $id ]] || [ "${BASH_REMATCH[1]}" != "$AC_DEVICE" ]; then
+        deny "sessions here may select only this machine's Chrome, deviceId $AC_DEVICE."
+      fi ;;
+    *__browser_batch)
+      if [[ $input =~ \"(mcp__[A-Za-z0-9_-]*__)?(select|switch)_browser\" ]]; then
+        deny "selecting a browser inside a batch is blocked."
+      fi ;;
+  esac
+}
+
+# For `view` on the other computer: one line, marked, because a login shell may print other things first.
+cmd_viewer_info() {
+  need_install
+  user_systemctl is-active --quiet "$NAME.service" || die "Chrome isn't running there; on that machine: $PROG restart"
+  if [ $# -gt 0 ]; then cmd_open "$1"; fi
+  echo "agent-chrome-viewer $(port) $(cat "$DATA_DIR/password") $(base64 < "$DATA_DIR/vncpasswd" | tr -d '\n')"
+}
+
+cmd_uninstall() {
+  local u
+  # shellcheck disable=SC2046
+  user_systemctl disable --now $(units) >/dev/null 2>&1 || true
+  for u in $(units); do
+    if [ -f "$SYSTEMD_DIR/$u" ] && head -1 "$SYSTEMD_DIR/$u" | grep -qF "$MARK"; then
+      rm -f "${SYSTEMD_DIR:?}/${u:?}"
+    fi
+  done
+  user_systemctl daemon-reload
+  rm -f "${CONFIG_DIR:?}/config"
+  echo "Removed the services. The profile is still signed in to its sites: $AC_PROFILE"
+  echo "Sign out at the sites themselves, then delete it. Also remove the guard hook from Claude Code's settings."
+}
+
+# ---- on your own computer --------------------------------------------------------------------------------------------
+
+# Each host has its own ssh connection, kept open in the background and controlled through a socket. The socket's name
+# is a checksum because socket paths are limited to about 100 characters.
+host_files() {
+  [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "not an ssh host: '$1'"
+  mkdir -p "$RUN_DIR"
+  chmod 700 "$RUN_DIR"
+  BASE="$RUN_DIR/$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+}
+connected() { ssh -S "$BASE.sock" -O check "$1" >/dev/null 2>&1; }
+
+cmd_view() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || die "usage: $PROG view <ssh-host> [URL]"
+  local host=$1 url=${2:-} cmd line rport pw vnc lport="" p had=""
+  host_files "$host"
+  [ -z "$url" ] || check_url "$url"
+  if ! connected "$host"; then
+    rm -f "${BASE:?}.sock" "${BASE:?}.port"
+    # Its output goes to a file: ssh stays in the background, and would hold the caller's output open.
+    ssh -f -N -M -S "$BASE.sock" -o ControlPersist=no -o ServerAliveInterval=30 -o ConnectTimeout=20 "$host" \
+      >"$BASE.log" 2>&1 </dev/null || { cat "$BASE.log" >&2; rm -f "${BASE:?}.log"; die "can't connect: ssh $host"; }
+  fi
+  cmd="AGENT_CHROME_NAME=$NAME $REMOTE viewer-info"
+  [ -z "$url" ] || cmd="$cmd $(printf '%q' "$url")"
+  line=$(ssh -S "$BASE.sock" "$host" "$cmd" </dev/null | grep '^agent-chrome-viewer ' | tail -1) || true
+  [ -n "$line" ] || die "no answer from $PROG on $host (is it installed there?)"
+  read -r _ rport pw vnc <<<"$line"
+  [[ $rport =~ ^[0-9]+$ && $pw =~ ^[A-Za-z0-9]+$ && $vnc =~ ^[A-Za-z0-9+/=]+$ ]] || die "unexpected answer from $host"
+  if [ -f "$BASE.port" ]; then read -r lport had < "$BASE.port" || true; fi
+  if [ -z "$lport" ] || [ "$had" != "$rport" ]; then
+    lport=""
+    for p in $(seq 5921 5960); do
+      if ssh -S "$BASE.sock" -O forward -o ExitOnForwardFailure=yes -L "127.0.0.1:$p:127.0.0.1:$rport" "$host" \
+          >/dev/null 2>&1; then
+        lport=$p; break
+      fi
+    done
+    [ -n "$lport" ] || die "no free local port between 5921 and 5960"
+    echo "$lport $rport" > "$BASE.port"
+  fi
+  if [ -n "${AGENT_CHROME_NO_VIEWER:-}" ]; then
+    :
+  elif [ "$(uname -s)" = Darwin ]; then
+    open "vnc://:$pw@127.0.0.1:$lport"
+  elif command -v vncviewer >/dev/null; then
+    printf '%s' "$vnc" | base64 -d > "$BASE.vncpasswd"
+    nohup vncviewer -passwd "$BASE.vncpasswd" "127.0.0.1::$lport" >/dev/null 2>&1 </dev/null &
+  else
+    echo "No vncviewer here (sudo apt install tigervnc-viewer). Any VNC viewer works; its password:" >&2
+    echo "  ssh $host cat .local/share/$NAME/password" >&2
+  fi
+  echo "$host's Chrome is at 127.0.0.1:$lport. When you are done: $PROG close $host"
+}
+
+cmd_close() {
+  [ $# -eq 1 ] || die "usage: $PROG close <ssh-host>"
+  host_files "$1"
+  if connected "$1"; then
+    ssh -S "$BASE.sock" -O exit "$1" >/dev/null 2>&1 || die "couldn't close the tunnel to $1"
+    echo "closed the tunnel to $1 (Chrome keeps running there)"
+  else
+    echo "no tunnel to $1"
+  fi
+  rm -f "${BASE:?}.sock" "${BASE:?}.port" "${BASE:?}.log" "${BASE:?}.vncpasswd"
+}
+
+cmd=${1:-help}
+[ $# -eq 0 ] || shift
+case $cmd in
+  install|status|open|screenshot|restart|pin|guard|uninstall|view|close) "cmd_$cmd" "$@" ;;
+  viewer-info) cmd_viewer_info "$@" ;;
+  version|--version) echo "$PROG $VERSION" ;;
+  help|-h|--help) usage ;;
+  *) die "unknown command '$cmd' (see: $PROG help)" ;;
+esac

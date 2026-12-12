@@ -3,12 +3,17 @@
   "owner": {
     "name": "Cole Wendrowski"
   },
-  "description": "Agent skills that held up in daily use: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, a shared overnight job queue, and a synced episode viewer.",
+  "description": "Agent skills that held up in daily use: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, a shared overnight job queue, a Chrome of their own for agents on a remote machine, and a synced episode viewer.",
   "plugins": [
     {
       "name": "all",
       "source": "./plugins/all",
-      "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat, night-queue and synced-episode-viewer. Each one stays its own plugin."
+      "description": "Every skill in this marketplace in one install: agent-chrome, fresh-eyes-review, heartbeat, night-queue and synced-episode-viewer. Each one stays its own plugin."
+    },
+    {
+      "name": "agent-chrome",
+      "source": "./plugins/agent-chrome",
+      "description": "Give the agents on an always-on Linux machine their own Chrome, signed in only to the sites you choose: it runs all the time, agents drive it with Claude in Chrome, and one command opens it on your own computer over SSH so you can sign in."
     },
     {
       "name": "fresh-eyes-review",
