@@ -1,5 +1,6 @@
 {
   "paths": [
+    "./plugins/agent-chrome/skills",
     "./plugins/fresh-eyes-review/skills",
     "./plugins/heartbeat/skills",
     "./plugins/night-queue/skills",

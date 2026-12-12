@@ -1,7 +1,7 @@
 {
   "name": "all",
-  "version": "1.1.0",
-  "description": "Every skill in this marketplace in one install: fresh-eyes-review, heartbeat, night-queue and synced-episode-viewer. Each one stays its own plugin.",
+  "version": "1.2.0",
+  "description": "Every skill in this marketplace in one install: agent-chrome, fresh-eyes-review, heartbeat, night-queue and synced-episode-viewer. Each one stays its own plugin.",
   "author": {
     "name": "Cole Wendrowski"
   },
@@ -13,6 +13,7 @@
     "agents"
   ],
   "dependencies": [
+    "agent-chrome",
     "fresh-eyes-review",
     "heartbeat",
     "night-queue",

@@ -1,0 +1,18 @@
+{
+  "name": "agent-chrome",
+  "version": "1.0.0",
+  "description": "Give the agents on an always-on Linux machine their own Chrome, signed in only to the sites you choose: it runs all the time, agents drive it with Claude in Chrome, and one command opens it on your own computer over SSH so you can sign in.",
+  "author": {
+    "name": "Cole Wendrowski"
+  },
+  "repository": "https://github.com/blobspire/agent-skills",
+  "homepage": "https://github.com/blobspire/agent-skills/tree/main/plugins/agent-chrome",
+  "license": "MIT",
+  "keywords": [
+    "browser",
+    "claude-in-chrome",
+    "remote",
+    "vnc",
+    "agents"
+  ]
+}

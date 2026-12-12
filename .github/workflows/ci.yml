@@ -22,7 +22,7 @@ jobs:
       - name: changed plugins bump their version
         if: github.event_name == 'pull_request'
         run: python scripts/check_repo.py --base "origin/${{ github.base_ref }}"
-      - name: checker and night-queue tests
+      - name: checker, agent-chrome and night-queue tests
         run: python -m unittest discover -v tests
 
   install:

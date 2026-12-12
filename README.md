@@ -6,6 +6,7 @@ the other agents that read the format.
 
 | Skill | What it does |
 |---|---|
+| [agent-chrome](plugins/agent-chrome/skills/agent-chrome/SKILL.md) | Gives the agents on an always-on Linux machine their own Chrome, signed in only to the sites you choose. It keeps running when your laptop is closed; one command opens it on your own computer over SSH, you sign in to a site and close it, and the agents can use that site from then on. |
 | [fresh-eyes-review](plugins/fresh-eyes-review/skills/fresh-eyes-review/SKILL.md) | Adversarial review before a change ships. Independent reviewers prove bugs by running the code, you reproduce every finding before fixing it, and the fixes are reviewed in turn until a round finds nothing blocking. |
 | [heartbeat](plugins/heartbeat/skills/heartbeat/SKILL.md) | Keeps an unattended session working for hours or days. An hourly wake-up, timed to land inside the one-hour prompt cache so it stays cheap, reads a state file, revives dead jobs, lands finished work and starts the next step. |
 | [night-queue](plugins/night-queue/skills/night-queue/SKILL.md) | One shared off-hours job queue for the agents on a machine. Jobs run one at a time in a nightly window and stop when it ends; the agent that queued a job is woken when it finishes, so it can queue a follow-up the same night. For GPU runs and smoke tests of cluster jobs on a machine people use by day. |
@@ -23,6 +24,7 @@ the other agents that read the format.
 Or pick only the ones you want:
 
 ```
+/plugin install agent-chrome@blobspire-skills
 /plugin install fresh-eyes-review@blobspire-skills
 /plugin install heartbeat@blobspire-skills
 /plugin install night-queue@blobspire-skills
@@ -51,6 +53,10 @@ Read a skill before installing it, as you would any code you run: these tell an 
 
 ## What each one costs and needs
 
+- **agent-chrome** needs a Linux machine with a systemd user session, Google Chrome, TigerVNC and openbox, plus the
+  Claude in Chrome extension; you view it from macOS or Linux over SSH. Its limit is the list of sites you sign in to:
+  every agent on that machine shares them, and the Claude extension in your everyday browser can still be in reach. The
+  skill says which accounts to keep out, and has a hook that keeps sessions on the right browser.
 - **fresh-eyes-review** spends tokens: one strong reviewer has used about 280k, and a long review ran 29 reviewers
   over 11 hours. The skill tells the agent to size the review by where the next real bug most likely is.
 - **heartbeat** is written for Claude Code: it uses CronCreate or `/loop`, and needs a host that wakes an idle session
@@ -72,7 +78,8 @@ Read a skill before installing it, as you would any code you run: these tell an 
 ## Contributing
 
 Issues and pull requests are welcome. `python scripts/check_repo.py` checks that the manifests agree, and
-`python -m unittest discover tests` tests that checker and night-queue (Linux). A change to a plugin's files needs a version bump in its
+`python -m unittest discover tests` tests that checker, agent-chrome and night-queue (the last two in
+full only on Linux). A change to a plugin's files needs a version bump in its
 `plugin.json`, since installed copies update by version (CI checks this).
 
 MIT licensed.
