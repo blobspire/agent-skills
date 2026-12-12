@@ -23,7 +23,7 @@
     {
       "name": "night-queue",
       "source": "./plugins/night-queue",
-      "description": "One shared off-hours job queue for the agents on a machine: jobs run one at a time in a nightly window, each stops when the window ends, and the agent that queued a job is woken when it finishes, so it can queue a follow-up the same night."
+      "description": "One shared job queue for the agents on a machine: jobs run one at a time in a nightly window and, with an idle check, whenever nobody needs the machine; a job stops when the window ends or someone needs the machine, and the agent that queued it is woken when it finishes, so it can queue a follow-up at once."
     },
     {
       "name": "synced-episode-viewer",
