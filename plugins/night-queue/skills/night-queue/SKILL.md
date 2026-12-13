@@ -52,10 +52,12 @@ The job is a script, and it runs under systemd, not in your shell:
   back. So if your script catches TERM to save its state, make it exit non-zero afterwards. (A script that doesn't
   catch TERM needs nothing: it dies of it, and is put back.)
 - **Background processes.** Wait for anything you start in the background. When the script exits, the runner
-  stops whatever it left running, so the next job runs alone. Each job runs in its own transient systemd scope, so
-  that covers processes it detached with `setsid` too. Don't start work in other units (`systemd-run`, a service, a
-  container daemon): that escapes the cleanup, the deadline and a preemption, and the next job would share the GPU
-  with it.
+  stops whatever it left running, so the next job runs alone. That covers processes it detached with `setsid`, and
+  ones it started in a scope of their own (`systemd-run --user --scope`): the queue knows them by a mark in their
+  environment, `NIGHT_QUEUE_JOB_MARK`, so pass your environment on. Work that a service manager or a daemon starts
+  for you (`systemd-run` without `--scope`, `systemctl start`, a container daemon) doesn't have it: that escapes the
+  cleanup, the deadline and a preemption, and the next job would share the GPU with it. See
+  [What a stop can reach](#what-a-stop-can-reach).
 - **Outputs** go in your own run directory, never in the queue's directory.
 - **GPU memory.** Check what is free first (`nvidia-smi`): other users' processes may hold some.
 - **Size.** Keep a job to a few hours, so other agents' jobs also run, and so a preemption costs little. Split long
@@ -73,7 +75,9 @@ night-queue wait 30_job        # start this in the background, right away
   It names the job `<priority>_<name>`. `add` also prints the policy and when the job will run. `--owner` and
   `--purpose` are required and are logged.
 - **Priority** is two digits, and lower runs first; jobs with the same priority run in name order. A job put back
-  after a preemption keeps its name, so it keeps its place. By convention:
+  after a preemption keeps its name, so it keeps its place, until it has been preempted 3 times: then every job that
+  was preempted less goes first, whatever its priority, so a job that can't run through doesn't block the rest. By
+  convention:
   - **10-29**: work that blocks people's robot or hardware time in the coming day (a model they will run in the
     morning, a check they wait on);
   - **50**: the default;
@@ -81,17 +85,19 @@ night-queue wait 30_job        # start this in the background, right away
 - `--max-runtime` (90m, 2h, 1h30m) bounds a job that starts outside the window; give a realistic figure plus some
   margin. `--night-only` keeps the job to the window: it never starts on idle time.
 - `night-queue cancel <job>` drops a queued job (its waiter exits 4) or stops a running one (its waiter reports
-  "cancelled"). To replace a job, cancel it and add the new version. Don't delete or signal the queue's files and
+  "cancelled"). It also removes a file that `status` shows as `skipped` because its name can't run. To replace a job, cancel it and add the new version. Don't delete or signal the queue's files and
   processes by hand.
 - Start `night-queue wait <job>` in the background as soon as you queue: in Claude Code, Bash with
   `run_in_background`; elsewhere, any background process your agent hears about when it exits. When it exits, you
   are woken with the job's rc and the last 25 lines of its log. Read them, fix what broke, and queue the next step.
   - The runner checks the queue every minute, so a follow-up queued at 3 a.m. runs that night.
-  - A preemption doesn't wake you: the job is back in the queue and `wait` keeps waiting. When the job finally ends,
-    `wait` also says how many times it was preempted and why.
+  - A preemption doesn't wake you at first: the job is back in the queue and `wait` keeps waiting. The third one does:
+    `wait` exits 5 and says why each happened, so you can make the job shorter, resumable or `--night-only`, or tell
+    the owner that the check counts the job's own load. The job is still queued; run `wait` again to go on waiting
+    (it returns after three more). When the job ends, `wait` also says how often it was preempted and why.
   - `wait` exits 0 once the job has run, whatever the job's own rc. It exits 3 if the window ended with the job still
     queued and the job can't run on idle time (no idle check, or `--night-only`): it stays queued for the next
-    night. It exits 4 if there is no such job.
+    night. It exits 4 if there is no such job, and 5 at the third preemption.
 - A job's rc, as `wait` explains it: 0 ok; "cancelled" after `night-queue cancel`; 124 or 137 marked "at the
   window's end" or "at its max runtime" when the deadline stopped it (137: it ignored TERM); 137 before the deadline
   usually means the memory cap or the kernel's OOM killer; other values above 128 are signals; "not-started" means
@@ -122,6 +128,7 @@ With an idle check set (`install --idle-check`), the queue also uses the machine
   5 minutes (`NQ_IDLE_LOG_S`), with a count of the changes it left out, so a check that flaps doesn't fill it.
 - The runner stays up all the time. It crosses windows, and restarts itself between jobs when its command or its
   settings change; the timer starts it again a minute after it stops for any reason.
+- A check that was still running when the job ended saw half of it, so its answer is dropped and the check runs again.
 - **To pause the queue, hold it** (`night-queue hold`, next section). Stopping `night-queue.service` doesn't: it
   stops the running job (recorded `lost`, not put back), and the timer starts the runner again a minute later. A hold
   lasts up to 24 hours; run it again to extend it. A running job goes on through a hold, so cancel it if it must stop
@@ -133,12 +140,19 @@ The check is a command, run as the queue's user:
   line of output is kept and logged). It is run in `$HOME` with no stdin.
 - It must finish within 20 s (`NQ_IDLE_TIMEOUT_S`). A timeout, a crash or a command that can't run counts as busy.
 - Keep it read-only: it runs every 30 s while jobs wait or run, and must never stop or signal anything itself.
-- Leave out the queue's own load, or a job would preempt itself. While a job runs, the check gets
-  `NIGHT_QUEUE_JOB`, `NIGHT_QUEUE_JOB_PGID`, `NIGHT_QUEUE_JOB_UNIT` (its scope) and `NIGHT_QUEUE_JOB_CGROUP`: the exact
-  cgroup that holds that job. Count a process as busy unless its cgroup (`/proc/<pid>/cgroup`) is that one or below
-  it. Compare the whole path, not a name like `night-queue`, so a process an earlier job left behind still counts.
-  The variable is empty when no job runs, and for a job without a scope whose runner was started by hand (then go by
-  the process group).
+- Leave out the job's own load, and nothing else, or a job would preempt itself. While a job runs, the check gets two
+  things to know its processes by, and a process is the job's if either holds:
+  - `NIGHT_QUEUE_JOB_CGROUP` is the exact cgroup that holds the job: its processes have that cgroup
+    (`/proc/<pid>/cgroup`) or one below it. Compare the whole path, not a name like `night-queue`, so a process an
+    earlier job left behind still counts as busy. It is empty for a job without a scope whose runner was started by
+    hand (then go by the process group, `NIGHT_QUEUE_JOB_PGID`).
+  - `NIGHT_QUEUE_RUNNING_MARK` is the job's mark: its processes have exactly `NIGHT_QUEUE_JOB_MARK=<that value>` in
+    their environment (`/proc/<pid>/environ`), also the ones in a scope the job made itself, which is beside the
+    job's cgroup and not below it. `grep -lzxF -- "NIGHT_QUEUE_JOB_MARK=$NIGHT_QUEUE_RUNNING_MARK"
+    /proc/[0-9]*/environ` finds them all in some 10 ms.
+
+  Both are empty when no job runs: never match on an empty one. The check also gets `NIGHT_QUEUE_JOB` and
+  `NIGHT_QUEUE_JOB_UNIT` (its scope).
 - When a sensor fails (a command missing, exiting non-zero, timing out, or printing something unexpected), say busy.
   A failed sensor can't tell that nobody is there.
 - What it should look at depends on the machine: a person's recent keyboard input at the console or in a terminal,
@@ -213,18 +227,18 @@ chooses the window, the policy, and whether jobs may also run on idle time (and 
 | Command | Does |
 |---|---|
 | `add <script> --owner W --purpose P [--needs N] [--priority NN] [--name X] [--max-runtime D] [--night-only]` | queue a job |
-| `wait <job>` | block until the job ends, then print its rc, any preemptions, and the end of its log |
-| `cancel <job>` | drop a queued job, or stop a running one |
+| `wait <job>` | block until the job ends, then print its rc, any preemptions, and the end of its log; also returns at its third preemption |
+| `cancel <job>` | drop a queued job (or a skipped file), or stop a running one |
 | `hold --until HH:MM --owner W --reason R` | start no job before then, within 24 h (run it again to move the time) |
 | `release [--owner W]` | clear the hold |
-| `status` | window, mode, idle check, policy, timer, any hold, running and queued jobs, recent log |
+| `status` | window, mode, idle check, policy, timer, any hold, running and queued jobs in the order they run (with their preemptions), skipped ones, recent log |
 | `window [--at [YYYY-MM-DD] HH:MM]` | whether a time is inside the window, and when jobs stop |
 | `where` | the queue directory |
 | `run` | the runner (the timer starts it; inside the window, or with an idle check, you can start it with `systemctl --user start --no-block night-queue.service`) |
 | `install [--idle-check CMD] [--idle-settle D] …`, `uninstall`, `version` | setup |
 
 The queue directory holds `queue/`; `running/` (the job, plus `<job>.pid` and `<job>.cg`, which identify its
-processes); `done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end`, `-at-max-runtime`, `-cancelled` or
+processes: pid, start time, boot, scope, mark and cgroup); `done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end`, `-at-max-runtime`, `-cancelled` or
 `-not-started` after the rc when that applies, or `.lost.sh`); `logs/<job>.<date>_<time>.log`; `hold`, while a hold is set (an ended one may stay; it is
 ignored); `idle`, the idle check's last result; and `runner.log`, with a line for every job queued, started, ended,
 preempted and cancelled, its owner, purpose and the GPU memory in use at its start, for every hold and release, and
@@ -232,12 +246,26 @@ for changes of the idle check's result.
 
 ## What a stop can reach
 The queue shares its user with everything else that user runs, so it is careful about what it signals:
-- It signals only the processes in the scope it made for that job, or, for a job without a scope, those in the process
-  group it started. It never goes by a process's name.
-- It checks this again before every signal: the scope carries the queue's and the job's name, the cgroup is the one
-  the job itself recorded, and that cgroup doesn't hold the runner. If a check fails, it signals nothing and
-  `runner.log` says `refusing to stop <job>` and why. The job then runs to its own deadline, and no other job starts
-  until it has ended.
+- It signals only the job's own processes: the ones in the scope it made for that job (for a job without a scope, in
+  the process group it started), and the ones that carry the job's mark. Every run of a job gets its own random mark in
+  its environment, which whatever it starts inherits, through `setsid` and into scopes the job makes itself. It never
+  goes by a process's name.
+- It checks this again before every signal: the scope and the mark carry the queue's and the job's name, the cgroup is
+  the one the job itself recorded, and neither the cgroup nor the mark is the runner's own. If a check fails, it
+  signals nothing and `runner.log` says `refusing to stop <job>` and why. The job then runs to its own deadline, and no
+  other job starts until it has ended.
+- These escape it, and so the deadline, a preemption and the cleanup:
+  - work that a service manager or a daemon starts for the job, without its environment: `systemd-run` without
+    `--scope`, `systemctl start`, containers run by a daemon, a command sent to a tmux server that was already up;
+  - in a scope the job made itself: a program started with a cleared environment (`env -i`), one that overwrites its
+    environment to show a title in `ps` (setproctitle), and one whose environment the kernel hides from its own user
+    (a setuid program, an ssh agent).
+- The other way round, a daemon that a job starts (a tmux server, say) is the job's, with everything later started
+  from it, and is stopped with the job.
+- If a job hands its environment to the service manager (`systemctl --user import-environment`, which some desktop
+  start scripts run), every service started after that carries the mark. The queue asks the manager before it signals,
+  and then goes by the scope or the process group alone; `runner.log` says so.
+- A scope that a job makes itself isn't under the queue's memory cap (`--memory-max`). Give it its own (`-p MemoryMax=`).
 
 ## Limits
 - One job at a time. Small jobs aren't packed beside a big one.
@@ -250,7 +278,10 @@ The queue shares its user with everything else that user runs, so it is careful 
   never read, and only a bounded part of a file is read. `runner.log` is the exception: it may be a link to a regular
   file, and `wait` reads all of it.
 - Without a systemd user manager or cgroup v2 (or with `NQ_JOB_SCOPE=off`), a job has no scope and is tracked by its
-  process group: a process it detaches with `setsid` then escapes every stop. `runner.log` says so.
+  process group and its mark: a process that leaves the group and clears its environment then escapes every stop.
+- A job that can't be moved out of `queue/` (a full or read-only disk) is skipped, and tried again after a minute, then
+  after twice as long each time, up to an hour. `status` shows it as `skipped`, as it does a file whose name can't
+  run. Cancelling the job and adding it again clears the wait.
 - While the runner works, `systemctl --user is-active night-queue.service` prints `activating`, not `active` (it is
   a oneshot service).
 - Owner and purpose are what each agent says. They make a record, not access control: the queue runs whatever the
