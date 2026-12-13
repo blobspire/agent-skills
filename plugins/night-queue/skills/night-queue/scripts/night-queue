@@ -785,6 +785,12 @@ cmd_run() {
     pick="" n_night=0
     for j in "${jobs[@]}"; do
       if [ -n "${skip[$j]:-}" ]; then continue; fi
+      # a file put there by hand under a name `add` refuses: such a name can't be its scope's, and its stop would be refused
+      if [[ ! ${j%.sh} =~ $NAME_RE ]]; then
+        log "not starting $(oneline "$j"): job names use letters, digits, - and _ only (use 'night-queue add'); skipping it"
+        skip[$j]=1
+        continue
+      fi
       # outside the window, a job added with --night-only waits; the others keep their order
       if [ "$mode" = idle ] && night_only "$Q/queue/$j"; then n_night=$(( n_night + 1 )); continue; fi
       pick=$j

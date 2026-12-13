@@ -310,16 +310,22 @@ class NightQueue(unittest.TestCase):
         self.assertEqual(len(list((self.q / "logs").glob("50_retry.*.log"))), 2)
         self.assertEqual(len(list((self.q / "done").glob("50_retry.*.rc1.sh"))), 2)
 
-    def test_an_odd_file_name_runs_and_does_not_stall_the_queue(self) -> None:
+    def test_an_odd_file_name_is_not_started_and_does_not_stall_the_queue(self) -> None:
+        """`add` refuses such a name. A job under it has no scope of that name, and could not be stopped."""
         self.open_for(8)
         (self.q / "queue").mkdir(parents=True)
-        (self.q / "queue" / "10_a\nb.sh").write_text("echo odd\n")
+        ran, odd = self.tmp / "ran", [self.q / "queue" / n for n in ("10_a\nb.sh", "11_a b.sh")]
+        for path in odd:
+            path.write_text(f"touch {ran}\n")
         good = self.add("good", "echo good-ran\n", "--priority", "60")
         t0 = time.monotonic()
         self.run_window()
         self.assertLess(time.monotonic() - t0, 15)
-        self.assertIn("end 10_a; b rc 0", self.log())     # the name can't start a line of its own in the log
-        self.assertNotIn("\nb rc 0", self.log())
+        self.assertFalse(ran.exists())
+        for path, shown in zip(odd, ("10_a; b.sh", "11_a b.sh")):   # the name can't start a line of its own in the log
+            self.assertTrue(path.exists(), "a file that isn't started stays where it is")
+            self.assertEqual(self.log().count(f"not starting {shown}: job names use"), 1)
+        self.assertNotIn("\nb", self.log())
         self.assertIn(f"end {good} rc 0", self.log())
 
     def test_an_entry_that_cannot_be_moved_is_skipped_without_spinning(self) -> None:
@@ -1096,7 +1102,10 @@ class NightQueue(unittest.TestCase):
         stub = self.tmp / "check"
         stub.write_text("#!/bin/sh\necho all quiet\n")
         stub.chmod(0o755)
-        r = self.nq("install", "--dir", str(self.q), "--idle-check", str(stub), "--idle-settle", "20m", "--no-enable")
+        now = dt.datetime.now()                                  # a window that isn't open, whenever this test runs
+        window = [(now + dt.timedelta(hours=h)).strftime("%H:%M") for h in (2, 3)]
+        r = self.nq("install", "--start", window[0], "--stop", window[1], "--dir", str(self.q), "--idle-check", str(stub),
+                    "--idle-settle", "20m", "--no-enable")
         self.assertIn("idle check: idle now (all quiet)", r.stdout)
         self.assertIn("idle check: " + str(stub) + ", settle 20m", r.stdout)
         service = text(self.tmp / "units" / "night-queue.service")
@@ -1213,6 +1222,9 @@ class NightQueue(unittest.TestCase):
         # that cgroup is not the job's alone, so the check is not told to leave it out
         self.assertRegex(text(self.checks), rf"job={name} pgid=\d+ cg=\n")
         self.stop(runner)
+        pid = int(text(bystander))                               # only this pid, and only while it is still that sleep
+        if alive(pid) and text(Path(f"/proc/{pid}/cmdline")).startswith("sleep\x0060"):
+            os.kill(pid, signal.SIGKILL)
 
     def test_a_preemption_needs_no_write_to_the_queue_directory(self) -> None:
         self.idle_setup(settle=1)
