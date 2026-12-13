@@ -3,7 +3,7 @@
   "owner": {
     "name": "Cole Wendrowski"
   },
-  "description": "Agent skills that held up in daily use: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, a shared overnight job queue, a Chrome of their own for agents on a remote machine, and a synced episode viewer.",
+  "description": "Agent skills for Claude Code and other agents: adversarial fresh-eyes review, an hourly heartbeat for unattended runs, a shared overnight job queue, a Chrome of their own for agents on a remote machine, and a synced episode viewer.",
   "plugins": [
     {
       "name": "all",
@@ -28,7 +28,7 @@
     {
       "name": "night-queue",
       "source": "./plugins/night-queue",
-      "description": "One shared job queue for the agents on a machine: jobs run one at a time in a nightly window and, with an idle check, whenever nobody needs the machine; a job stops when the window ends or someone needs the machine, and the agent that queued it is woken when it finishes, so it can queue a follow-up at once."
+      "description": "One shared job queue for the agents on a Linux machine (needs systemd): jobs run one at a time in a nightly window and, with an idle check, whenever nobody needs the machine; a job stops when the window ends or someone needs the machine, and the agent that queued it is woken when it finishes, so it can queue a follow-up at once."
     },
     {
       "name": "synced-episode-viewer",

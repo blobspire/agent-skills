@@ -1,16 +1,15 @@
 # agent-skills
 
-Skills I use every day with Claude Code and Codex, cleaned up for anyone to use. Each is a plain
-[Agent Skills](https://agentskills.io) folder (`SKILL.md` plus any scripts), so it works in Claude Code, Codex and
-the other agents that read the format.
+Skills I use with Claude Code, cleaned up for anyone to use. Each is a plain [Agent Skills](https://agentskills.io)
+folder (`SKILL.md` plus any scripts), so Codex and other agents that read the format can load it too.
 
-| Skill | What it does |
-|---|---|
-| [agent-chrome](plugins/agent-chrome/skills/agent-chrome/SKILL.md) | Gives the agents on an always-on Linux machine their own Chrome, signed in only to the sites you choose. It keeps running when your laptop is closed; one command opens it on your own computer over SSH, you sign in to a site and close it, and the agents can use that site from then on. |
-| [fresh-eyes-review](plugins/fresh-eyes-review/skills/fresh-eyes-review/SKILL.md) | Adversarial review before a change ships. Independent reviewers prove bugs by running the code, you reproduce every finding before fixing it, and the fixes are reviewed in turn until a round finds nothing blocking. |
-| [heartbeat](plugins/heartbeat/skills/heartbeat/SKILL.md) | Keeps an unattended session working for hours or days. An hourly wake-up, timed to land inside the one-hour prompt cache so it stays cheap, reads a state file, revives dead jobs, lands finished work and starts the next step. |
-| [night-queue](plugins/night-queue/skills/night-queue/SKILL.md) | One shared job queue for the agents on a machine. Jobs run one at a time in a nightly window and, with an idle check, whenever nobody needs the machine; a job stops when the window ends or someone needs the machine (then it goes back in the queue), and the agent that queued it is woken when it finishes, so it can queue a follow-up at once. For GPU runs and smoke tests of cluster jobs on a machine people also use. |
-| [synced-episode-viewer](plugins/synced-episode-viewer/skills/synced-episode-viewer/SKILL.md) | Builds a page that plays robot or agent episodes side by side on one clock, with per-step telemetry lanes, event spans and verdicts under each video. Ships a library, a self-test and a headless browser check. |
+| Skill | Needs | What it does |
+|---|---|---|
+| [agent-chrome](plugins/agent-chrome/skills/agent-chrome/SKILL.md) | Linux, Claude Code with Claude in Chrome | Gives the agents on an always-on Linux machine their own Chrome, signed in only to the sites you choose. It keeps running when your laptop is closed; one command opens it on your own computer over SSH, you sign in to a site and close it, and the agents can use that site from then on. |
+| [fresh-eyes-review](plugins/fresh-eyes-review/skills/fresh-eyes-review/SKILL.md) | An agent that can start subagents | Adversarial review before a change ships. Independent reviewers prove bugs by running the code, you reproduce every finding before fixing it, and the fixes are reviewed in turn until a round finds nothing blocking. |
+| [heartbeat](plugins/heartbeat/skills/heartbeat/SKILL.md) | Claude Code (the pattern carries over) | Keeps an unattended session working for hours or days. An hourly wake-up, timed to land inside the one-hour prompt cache so it stays cheap, reads a state file, revives dead jobs, lands finished work and starts the next step. |
+| [night-queue](plugins/night-queue/skills/night-queue/SKILL.md) | Linux with systemd | One shared job queue for the agents on a machine. Jobs run one at a time in a nightly window and, with an idle check, whenever nobody needs the machine; a job stops when the window ends or someone needs the machine (then it goes back in the queue), and the agent that queued it is woken when it finishes, so it can queue a follow-up at once. For GPU runs and smoke tests of cluster jobs on a machine people also use. |
+| [synced-episode-viewer](plugins/synced-episode-viewer/skills/synced-episode-viewer/SKILL.md) | Python | Builds a page that plays robot or agent episodes side by side on one clock, with per-step telemetry lanes, event spans and verdicts under each video. Ships a library, a self-test and a headless browser check. |
 
 ## Install
 
