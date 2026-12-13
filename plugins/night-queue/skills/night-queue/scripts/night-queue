@@ -178,30 +178,37 @@ max_runtime() {
   if [[ $m =~ ^[1-9][0-9]{0,8}$ ]]; then echo "$m"; else echo "$NQ_MAX_RUNTIME_S"; fi
 }
 # read_history: what runner.log says about the queued jobs since each was last queued. Sets PRE_N[job] (times it was
-# preempted), PRE_WHY[job] (when and why it last was) and STUCK[job] (why the last try to start it failed).
-declare -A PRE_N=() PRE_WHY=() STUCK=()
+# preempted), PRE_NEW[job] (those since the last window opened), PRE_WHY[job] (when and why it last was) and STUCK[job]
+# (why the last try to start it failed). A window is told by its end, so a runner that starts again inside one doesn't
+# open it a second time.
+declare -A PRE_N=() PRE_NEW=() PRE_WHY=() STUCK=()
 read_history() {
-  local j n stuck why
-  PRE_N=() PRE_WHY=() STUCK=()
-  while IFS=$'\t' read -r j n stuck why; do
-    if [ -n "$j" ]; then PRE_N[$j]=$n STUCK[$j]=${stuck#-} PRE_WHY[$j]=$why; fi
+  local j n new stuck why
+  PRE_N=() PRE_NEW=() PRE_WHY=() STUCK=()
+  while IFS=$'\t' read -r j n new stuck why; do
+    if [ -n "$j" ]; then PRE_N[$j]=$n PRE_NEW[$j]=$new STUCK[$j]=${stuck#-} PRE_WHY[$j]=$why; fi
   done < <(log_lines | awk '
-    $2 == "queued" { n[$3] = 0; why[$3] = stuck[$3] = "" }
+    /^[^ ]+ (window open|runner up [(]night-queue [^ ]*[)]); jobs stop at / {
+      w = $0; sub(/^[^;]*; jobs stop at /, "", w); sub(/;.*/, "", w)
+      if (w != win) { win = w; split("", new) }
+    }
+    $2 == "queued" { n[$3] = new[$3] = 0; why[$3] = stuck[$3] = "" }
     $2 == "start" { stuck[$3] = "" }
     $2 == "end" { delete n[$3]; delete stuck[$3] }
-    $2 == "preempted" { n[$3]++; i = index($0, "; busy: "); why[$3] = substr($1, 12, 5) " (" (i ? substr($0, i + 8, 160) : "?") ")" }
+    $2 == "preempted" { n[$3]++; new[$3]++; i = index($0, "; busy: "); why[$3] = substr($1, 12, 5) " (" (i ? substr($0, i + 8, 160) : "?") ")" }
     $2 == "could" && $3 == "not" && $4 == "move" { j = $5; sub(/[.]sh$/, "", j); n[j] += 0; i = index($0, "; "); stuck[j] = substr($0, i + 2, 160) }
     END { for (j in n) if (n[j] || stuck[j] != "") { s = stuck[j]; w = why[j]; gsub(/\t/, " ", s); gsub(/\t/, " ", w)
-            printf "%s\t%d\t-%s\t%s\n", j, n[j], s, w } }')
+            printf "%s\t%d\t%d\t-%s\t%s\n", j, n[j], new[j], s, w } }')
 }
 # run_order: the queued files in the order they run: by name (so by priority), but a job preempted PREEMPT_LIMIT times or
-# more goes behind every job preempted less, or one that can never run through would hold up everything behind it.
+# more goes behind every job preempted less, or one that can never run through would hold up everything behind it. Only
+# preemptions since the last window opened count: people who were at the machine by day don't cost a job its night.
 PREEMPT_LIMIT=3
 run_order() {
   local j n
   read_history
   while IFS= read -r -d '' j; do
-    n=${PRE_N[${j%.sh}]:-0}
+    n=${PRE_NEW[${j%.sh}]:-0}
     [ "$n" -ge "$PREEMPT_LIMIT" ] || n=0
     printf '%08d %s\0' "$n" "$j"
   done < <(queued) | LC_ALL=C sort -z | while IFS= read -r -d '' j; do printf '%s\0' "${j#* }"; done
@@ -388,6 +395,8 @@ proc_field() {
   echo "${!n}"
 }
 proc_start() { proc_field "$1" 20; }
+# tick: now, on the clock proc_start uses (the start time of the subshell that asks)
+tick() { proc_start "$BASHPID"; }
 boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown; }
 cgroup_of() {
   local l
@@ -413,14 +422,17 @@ new_mark() {
 }
 # mark_ok <mark> <job>: a mark this queue made for that job
 mark_ok() { local LC_ALL=C; [[ $1 =~ ^"$QTAG"[.]"$2"[.][0-9]+[.][0-9a-f]{16}$ ]]; }
-# mark_shared <mark>: the user's service manager carries it too. A job that hands its environment to the manager
+# mark_shared <mark>: does the user's service manager carry it too? A job that hands its environment to the manager
 # (`systemctl --user import-environment`, a desktop's start script) marks every service started from then on, whoever
-# starts it. A manager that doesn't answer counts as that: it can't be told.
+# starts it. 0: it does; 1: it doesn't, or there is no manager; 2: no answer, though there is one (it timed out, or it
+# failed and yet it made the scope of the job aimed at). KILL ends a try: a runner that is stopping ignores TERM, and
+# so does what it starts. (timeout then exits 137 or 124, depending on whose it is.)
 mark_shared() {
   local out rc=0
-  out=$(timeout 3 systemctl --user show-environment 2>/dev/null) || rc=$?
-  [ "$rc" != 124 ] || return 0
-  [[ $'\n'$out$'\n' == *$'\n'"$MARK_VAR=$1"$'\n'* ]]
+  out=$(timeout --signal=KILL 3 systemctl --user show-environment 2>/dev/null) || rc=$?
+  if [[ $'\n'$out$'\n' == *$'\n'"$MARK_VAR=$1"$'\n'* ]]; then return 0; fi
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ] || { [ "$rc" != 0 ] && [ -n "$T_UNIT" ]; }; then return 2; fi
+  return 1
 }
 SCOPES=""   # 1: scopes work; 0: they don't
 SD_ARGS=()  # what keeps systemd-run from expanding ${...} in a job's arguments, where it would
@@ -463,21 +475,47 @@ scope_cgroup() {
 # target is never the cgroup or the process group this night-queue command itself runs in, nor a mark it carries
 # itself: without a scope that cgroup also holds whatever else runs there (the terminal, the session that started the
 # runner).
-T_JOB="" T_UNIT="" T_CG="" T_PGID="" T_START="" T_MARK="" REFUSED="" REFUSED_SELF="" REFUSE_LOGGED="" SHARED_LOGGED=""
+T_JOB="" T_UNIT="" T_CG="" T_PGID="" T_START="" T_MARK="" REFUSED="" REFUSED_SELF="" REFUSE_LOGGED=""
+# T_SURE: which of the processes that carry the mark aimed at may be signalled: "all", or only those that started before
+# that tick. CLEAR_MARK was last known not to be the manager's at CLEAR_AT; SHARED_MARK was seen to be.
+T_SURE=0 CLEAR_MARK="" CLEAR_AT=0 SHARED_MARK="" SILENT_LOGGED=""
 # aim <job> <scope or ""> <its cgroup> <process group> <the start time of that group's leader> [<mark>]
 aim() {
   T_JOB=$1 T_UNIT=$2 T_CG=$3 T_PGID=$4 T_START=$5 T_MARK=${6:-}
   if [[ ! $T_PGID =~ ^[1-9][0-9]{0,9}$ ]] || [ "$T_PGID" -le 1 ]; then T_PGID=""; fi
   vet_mark
 }
-# vet_mark: go by the mark only while it is the job's alone. Once the service manager has it, services that are not the
-# job's carry it too, and only the job's scope or process group is left to go by.
+# vet_mark: ask the service manager whether the mark is the job's alone, since services that are not the job's carry it
+# once the manager has it.
+# - It has it: the mark is dropped for good, here and on record (what the manager started meanwhile keeps the mark, even
+#   if the manager loses it again), and only the job's scope or process group is left to go by.
+# - It doesn't: whatever carries the mark is the job's.
+# - It doesn't answer: the job's processes keep the mark, and the idle check gets it as before, but what carries it may
+#   be signalled only if it started before the manager was last known not to have it. The others may be services. They
+#   are not signalled, and not forgotten: see set_aside.
 vet_mark() {
-  if [ -z "$T_MARK" ] || ! mark_shared "$T_MARK"; then return 0; fi
-  if [ "$SHARED_LOGGED" != "$T_MARK" ]; then
-    log "the service manager has the environment of $(oneline "$T_JOB") (or doesn't answer), so other services may carry its mark: only its scope or process group is stopped"
-  fi
-  SHARED_LOGGED=$T_MARK T_MARK=""
+  local at rc=0
+  [ -n "$T_MARK" ] || return 0
+  if [ "$T_MARK" = "$SHARED_MARK" ]; then T_MARK=""; return 0; fi
+  at=$(tick) || at=0
+  mark_shared "$T_MARK" || rc=$?
+  case $rc in
+    0)
+      log "the service manager has the environment of $(oneline "$T_JOB"), so other services may carry its mark: only its scope or process group is stopped"
+      SHARED_MARK=$T_MARK
+      drop_rec_mark
+      T_MARK=""
+      ;;
+    1) T_SURE=all CLEAR_MARK=$T_MARK CLEAR_AT=$at ;;
+    *) T_SURE=0; if [ "$CLEAR_MARK" = "$T_MARK" ]; then T_SURE=$CLEAR_AT; fi ;;
+  esac
+}
+# drop_rec_mark: take the mark aimed at out of the job's record, so no other command goes by it later
+drop_rec_mark() {
+  local pid start boot unit mark rec="$Q/running/$T_JOB.pid" new="$Q/running/.$T_JOB.pid.new"
+  read -r pid start boot unit mark < <(start_of "$rec" 4096) || true
+  [ "${mark:-}" = "$T_MARK" ] || return 0
+  { rm -f -- "$new" && echo "$pid $start $boot $unit -" > "$new" && mv -f -- "$new" "$rec"; } 2>/dev/null || true
 }
 # target_ok: the aim names that job and nothing else. Sets REFUSED: why not, and REFUSED_SELF when it is because this
 # process is itself part of the job.
@@ -523,7 +561,14 @@ marked() {
   done 2>/dev/null < "/proc/$1/environ" || true
   return 1
 }
-# in_target <pid>: that process is in the scope (or, without one, the process group) aimed at, or carries the mark, now
+# sure <pid>: when the service manager doesn't answer, that process had the mark before it could be the manager's
+sure() {
+  local s
+  [ "$T_SURE" != all ] || return 0
+  s=$(proc_start "$1") && [ "$s" -lt "$T_SURE" ]
+}
+# in_target <pid>: that process is in the scope (or, without one, the process group) aimed at, or carries the mark and
+# surely has it from the job, now
 in_target() {
   local cg
   [ "$1" != "$$" ] || return 1
@@ -533,7 +578,7 @@ in_target() {
   elif [ -n "$T_PGID" ] && [ "$(proc_field "$1" 3)" = "$T_PGID" ]; then
     return 0
   fi
-  marked "$1"
+  marked "$1" && sure "$1"
 }
 # job_procs: the live processes of the job aimed at, one per line; none when the aim is not ok. Zombies are left out:
 # they have already ended.
@@ -553,47 +598,85 @@ job_procs() {
     if [ "$(proc_field "$p" 1 || echo Z)" != Z ]; then echo "$p"; fi
   done
 }
-# job_left [<pid to spare>]: some process of the job aimed at (other than that one) is still running. A process in the
-# middle of an exec shows no environment for an instant, so with a mark it looks twice before it says no.
+# job_left [<pid to spare>] [<test>]: some process of the job aimed at (other than that one) is still running, and passes
+# that test. A process in the middle of an exec shows no environment for an instant, so with a mark it looks twice before
+# it says no.
 job_left() {
   local p
-  for p in $(job_procs); do [ "$p" = "${1:-}" ] || return 0; done
+  for p in $(job_procs); do if [ "$p" != "${1:-}" ] && "${2:-true}" "$p"; then return 0; fi; done
   [ -n "$T_MARK" ] || return 1
   sleep 0.05
-  for p in $(job_procs); do [ "$p" = "${1:-}" ] || return 0; done
+  for p in $(job_procs); do if [ "$p" != "${1:-}" ] && "${2:-true}" "$p"; then return 0; fi; done
   return 1
 }
+# unsure: the mark aimed at can't be vouched for right now, as the service manager doesn't answer
+unsure() { [ -n "$T_MARK" ] && [ "$T_SURE" != all ]; }
+# stop_left [<pid to spare>]: some process of it that may be signalled is still running
+stop_left() { if unsure; then job_left "${1:-}" in_target; else job_left "${1:-}"; fi; }
 # signal_job <signal> [<pid to spare>]: signal each process of the job aimed at (other than that one)
 signal_job() {
   local p
   vet_mark
   target_ok || { refuse; return 1; }
+  if unsure && [ "$SILENT_LOGGED" != "$T_MARK" ]; then
+    log "the service manager doesn't answer whether it has the mark of $(oneline "$T_JOB"): stopping its scope or process group, and what carried the mark before it could be the manager's"
+    SILENT_LOGGED=$T_MARK
+  fi
   for p in $(job_procs); do
     if [ "$p" != "${2:-}" ] && in_target "$p"; then kill -"$1" "$p" 2>/dev/null || true; fi
   done
 }
 # stop_job <grace s> [<pid to spare>]: TERM every process of the job aimed at, then KILL what is left after the grace
 # (and for up to 5 s more, what still appears). Fails, having signalled nothing, when the target can't be verified. A
-# preemption spares the job's timeout process, which then passes on the job's own exit status.
+# preemption spares the job's timeout process, which then passes on the job's own exit status. What may not be signalled
+# yet (see vet_mark) is not waited for: whoever drops the job's record calls set_aside.
 stop_job() {
   local end
   mono; end=$(( MONO + $1 * 100 ))
   signal_job TERM "${2:-}" || return 1
-  while job_left "${2:-}"; do
+  while stop_left "${2:-}"; do
     mono
     if [ "$MONO" -ge "$end" ]; then break; fi
     sleep 0.2
   done
   mono; end=$(( MONO + 500 ))
-  while job_left "${2:-}"; do
+  while stop_left "${2:-}"; do
     signal_job KILL "${2:-}" || return 1
     sleep 0.2
     mono
     if [ "$MONO" -ge "$end" ]; then
-      if job_left "${2:-}"; then log "$(oneline "$T_JOB") still has processes after KILL: $(oneline "$(job_procs)")"; fi
+      if stop_left "${2:-}"; then log "$(oneline "$T_JOB") still has processes after KILL: $(oneline "$(job_procs)")"; fi
       break
     fi
   done
+}
+# set_aside: the record of the job aimed at is about to go, but something that carries its mark still runs and was not
+# signalled, because the service manager didn't answer. Note it in running/<job>.left: no job starts until finish_left
+# has dealt with it.
+set_aside() {
+  if ! unsure || ! target_ok || ! job_left; then return 0; fi
+  log "$(oneline "$T_JOB") is stopped, except for what may be someone else's: process(es) $(oneline "$(job_procs)") carry its mark, and the service manager doesn't answer whether it has that too; no job starts until it answers or they end"
+  { rm -f -- "$Q/running/$T_JOB.left"; echo "$(boot_id) $T_MARK ${T_UNIT:--} ${T_CG:--}" > "$Q/running/$T_JOB.left"; } 2>/dev/null || true
+}
+# finish_left: what set_aside noted: stop it once the service manager says the mark is the job's alone, leave it alone
+# once it says it isn't. Fails while there is some of it and no answer. Only the runner calls it.
+finish_left() {
+  local f b boot mark unit cg rc=0
+  for f in "$Q"/running/*.left; do
+    [ -e "$f" ] || continue
+    b=$(basename "$f" .left) boot="" mark="" unit="" cg=""
+    read -r boot mark unit cg < <(start_of "$f" 4096) || true
+    if [ -n "$boot" ] && [ "$boot" != unknown ] && [ "$boot" = "$(boot_id)" ]; then
+      aim "$b" "${unit#-}" "${cg#-}" "" "" "$mark"
+      if [ -n "$T_MARK$T_UNIT" ] && ! target_ok; then refuse
+      elif target_ok && job_left; then
+        if ! unsure && stop_job "$(preempt_grace)" && ! unsure; then log "stopped what $(oneline "$b") had left running"; fi
+        if unsure && job_left; then rc=1; continue; fi
+      fi
+    fi
+    rm -f -- "$f" 2>/dev/null || true
+  done
+  return "$rc"
 }
 # kill_child <pid> [group]: TERM a helper of this runner (a sleep, the idle check), or the process group it leads
 kill_child() {
@@ -639,6 +722,7 @@ recover_lost() {
       [ "$mode" = runner ] || continue
       log "stopping $(oneline "$b"): still running, but its runner died"
       stop_job "$NQ_KILL_AFTER_S" || true
+      set_aside
     fi
     mark_lost "$b"
   done
@@ -740,6 +824,7 @@ run_job() {
   mark=$(new_mark "$b" "$6") || mark=""
   { echo "0 0 $(boot_id) ${unit:--} ${mark:--}" > "$rec"; } 2>/dev/null || return 1
   CUR_JOB=$b CUR_UNIT=$unit CUR_CG="" CUR_START="" CUR_MARK=$mark
+  CLEAR_MARK=$mark; CLEAR_AT=$(tick) || CLEAR_AT=0         # nothing has this mark yet
   ( cd "$HOME" && { [ -z "$mark" ] || export "$MARK_VAR=$mark"; } \
       && NIGHT_QUEUE_JOB=$b NIGHT_END=$end NIGHT_QUEUE_MODE=$mode exec "${cmd[@]}" ) \
     > "$logf" 2>&1 < /dev/null 9>&- &
@@ -777,7 +862,8 @@ run_job() {
     grace=$NQ_KILL_AFTER_S
     if [ -n "$PREEMPTED$LATE" ]; then grace=$(preempt_grace)
     elif [ "$(date +%s)" -ge $(( end - 1 )) ]; then grace=$(( end + NQ_KILL_AFTER_S - $(date +%s) )); [ "$grace" -ge 0 ] || grace=0; fi
-    if stop_job "$grace"; then log "stopped what $(oneline "$b") left running in the background"; fi
+    if stop_job "$grace" && ! { unsure && job_left; }; then log "stopped what $(oneline "$b") left running in the background"; fi
+    set_aside
   fi
   rm -f -- "$rec" "$Q/running/$b.cg" 2>/dev/null || true
   CUR_PID="" CUR_START="" CUR_JOB="" CUR_UNIT="" CUR_CG="" CUR_MARK=""
@@ -802,6 +888,7 @@ stop_current() {
       sleep 0.1
     done
     stop_job "$NQ_KILL_AFTER_S" || kill_child "$CUR_PID"
+    set_aside
     mark_lost "$CUR_JOB"
     CUR_JOB=""
   fi
@@ -844,6 +931,7 @@ cmd_run() {
   trap on_runner_signal TERM INT HUP
   trap on_runner_exit EXIT
   recover_lost runner
+  finish_left || true
   local w state end
   if ! w=$( { check_settings && window "$(date +%s)"; } 2>&1 ); then
     log "cannot start: $(oneline "$w") (settings: $CONFIG)"; echo "$w" >&2; exit 2
@@ -858,7 +946,7 @@ cmd_run() {
     log "runner up (night-queue $VERSION) outside the window ($NQ_START-$NQ_STOP); a job starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") (idle check: $NQ_IDLE_CHECK)"
   fi
   local quiet=0 left s owner purpose gpu b j pick mark now held="" bad_hold="" mode="" prev_mode="" dl n_night n_skip
-  local waiting="" waiting_logged=0 started
+  local waiting="" waiting_logged=0 started left_over
   local -a jobs
   # files not to be tried: odd ones (names that can't run, logged once), and ones that could not be moved, until a time
   local -A odd=() skip_until=() skip_id=() skip_s=()
@@ -877,11 +965,16 @@ cmd_run() {
         exit 1
       fi
     fi
+    left_over=""
+    if ! finish_left; then left_over=1; fi
     left=$(( end - now ))
     if [ "$state" = in ] && [ "$left" -gt "$NQ_MIN_LEFT_S" ]; then
       mode=window
     elif idle_on; then
       mode=idle
+    elif [ -n "$left_over" ]; then
+      nap "$NQ_IDLE_POLL_S"                                # nothing starts any more, but this still has to be finished
+      continue
     else
       log "window over; ${#jobs[@]} job(s) wait for the next window"
       break
@@ -893,6 +986,7 @@ cmd_run() {
         log "window over; $n_night night-only job(s) wait for the next window; $(( ${#jobs[@]} - n_night )) other(s) run when the machine is idle"
       elif [ "$prev_mode" = idle ]; then
         log "window open; jobs stop at $(when "$end")"
+        mapfile -d '' -t jobs < <(run_order)               # preemptions before it don't count any more
       fi
       prev_mode=$mode quiet=0 waiting=""
     fi
@@ -918,6 +1012,7 @@ cmd_run() {
       else log "hold over (released); jobs may start now"; fi
       held="" quiet=0
     fi
+    if [ -n "$left_over" ]; then nap "$NQ_IDLE_POLL_S"; continue; fi
     pick="" n_night=0 n_skip=0
     for j in "${jobs[@]}"; do
       # a file put there by hand under a name `add` refuses: such a name can't be its scope's, and its stop would be refused
@@ -1201,7 +1296,12 @@ cmd_wait() {
       why=$(log_lines | preempts "$n" || true)
       echo "night-queue job $n has not ended: it was stopped ${why%%$'\t'*} times because the machine got busy: ${why#*$'\t'}"
       if [ -e "$Q/running/$n.sh" ]; then echo "it is running again now"
-      else echo "it is still queued, behind the jobs that were preempted less; it runs again from the top when its turn comes"; fi
+      else
+        read_history
+        why=""
+        if [ "${PRE_NEW[$n]:-0}" -ge "$PREEMPT_LIMIT" ]; then why=", behind the jobs that were preempted less"; fi
+        echo "it is still queued$why; it runs again from the top when its turn comes"
+      fi
       echo "if the idle check takes the job's own load for someone else's, fix that; else make the job shorter or resumable, or cancel it and add it with --night-only"
       echo "to go on waiting, run this again: night-queue wait $n"
       exit 5
@@ -1260,7 +1360,11 @@ cmd_cancel() {
   : > "$Q/running/$n.cancel"
   log "cancel $n: stopping it"
   if ! stop_job "$NQ_KILL_AFTER_S"; then rm -f -- "$Q/running/$n.cancel"; die "cancel: did not stop $n: $REFUSED"; fi
-  echo "stopped $n; the runner logs its end"
+  if unsure && job_left; then
+    echo "stopped $n, except for process(es) $(oneline "$(job_procs)"): the service manager doesn't answer whether they are the job's; the runner stops them once it does"
+  else
+    echo "stopped $n; the runner logs its end"
+  fi
 }
 
 # hold: start no job before a time: the next time the clock shows it, so within 24 hours, by day or by night (the
@@ -1385,7 +1489,7 @@ cmd_window() {
 preempt_note() {
   local n=${PRE_N[$1]:-0} more=""
   [ "$n" -gt 0 ] || return 0
-  if [ "$n" -ge "$PREEMPT_LIMIT" ]; then more="; jobs preempted less go first"; fi
+  if [ "${PRE_NEW[$1]:-0}" -ge "$PREEMPT_LIMIT" ]; then more="; jobs preempted less go first"; fi
   echo " [preempted $n time(s), last at ${PRE_WHY[$1]}$more]"
 }
 
@@ -1443,6 +1547,10 @@ cmd_status() {
     [ -e "$f" ] || continue
     line=$(basename "$f" .sh)
     echo "running: $line (owner: $(header owner "$f"); purpose: $(header purpose "$f"))$(preempt_note "$line")"
+  done
+  for f in "$Q"/running/*.left; do
+    [ -e "$f" ] || continue
+    echo "left:    $(basename "$f" .left): something that carries its mark still runs, and the service manager doesn't answer whether it is the job's; no job starts until it does"
   done
   # in the order they run
   while IFS= read -r -d '' f; do

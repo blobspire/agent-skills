@@ -51,13 +51,19 @@ The job is a script, and it runs under systemd, not in your shell:
 - **Exit 0 means done**, even when the job was being stopped at that moment: it is then recorded as ended, not put
   back. So if your script catches TERM to save its state, make it exit non-zero afterwards. (A script that doesn't
   catch TERM needs nothing: it dies of it, and is put back.)
-- **Background processes.** Wait for anything you start in the background. When the script exits, the runner
-  stops whatever it left running, so the next job runs alone. That covers processes it detached with `setsid`, and
-  ones it started in a scope of their own (`systemd-run --user --scope`): the queue knows them by a mark in their
-  environment, `NIGHT_QUEUE_JOB_MARK`, so pass your environment on. Work that a service manager or a daemon starts
-  for you (`systemd-run` without `--scope`, `systemctl start`, a container daemon) doesn't have it: that escapes the
-  cleanup, the deadline and a preemption, and the next job would share the GPU with it. See
-  [What a stop can reach](#what-a-stop-can-reach).
+- **Background processes.** Wait for anything you start in the background. When the script exits, the runner stops
+  whatever it left running, so the next job runs alone. That covers processes it detached with `setsid`, and ones it
+  started in a scope of their own (`systemd-run --user --scope`): the queue knows them by a mark in their environment,
+  `NIGHT_QUEUE_JOB_MARK`, so pass your environment on to the job's own processes, and to nothing else (next point).
+  Work that a service manager or a daemon starts for you (`systemd-run` without `--scope`, `systemctl start`, a
+  container daemon) doesn't have it: that escapes the cleanup, the deadline and a preemption, and the next job would
+  share the GPU with it. See [What a stop can reach](#what-a-stop-can-reach).
+- **Don't spread the job's environment.** Whatever inherits the mark is stopped with the job:
+  - never source or export a running job's environment (a saved `env`, a copy of `/proc/<pid>/environ`) into a shell, a
+    session or the service manager: what you start from there would be killed when the job ends;
+  - don't start anything from a job that others will share, like a tmux server or an ssh master connection
+    (`ControlMaster`, also `auto`): the sessions opened through it later would die with the job. Start those outside the
+    queue, before the job.
 - **Outputs** go in your own run directory, never in the queue's directory.
 - **GPU memory.** Check what is free first (`nvidia-smi`): other users' processes may hold some.
 - **Size.** Keep a job to a few hours, so other agents' jobs also run, and so a preemption costs little. Split long
@@ -76,8 +82,9 @@ night-queue wait 30_job        # start this in the background, right away
   `--purpose` are required and are logged.
 - **Priority** is two digits, and lower runs first; jobs with the same priority run in name order. A job put back
   after a preemption keeps its name, so it keeps its place, until it has been preempted 3 times: then every job that
-  was preempted less goes first, whatever its priority, so a job that can't run through doesn't block the rest. By
-  convention:
+  was preempted less goes first, whatever its priority, so a job that can't run through doesn't block the rest. The
+  count for this starts again when a window opens, so being stopped for people by day doesn't cost a job its place at
+  night. By convention:
   - **10-29**: work that blocks people's robot or hardware time in the coming day (a model they will run in the
     morning, a check they wait on);
   - **50**: the default;
@@ -85,8 +92,8 @@ night-queue wait 30_job        # start this in the background, right away
 - `--max-runtime` (90m, 2h, 1h30m) bounds a job that starts outside the window; give a realistic figure plus some
   margin. `--night-only` keeps the job to the window: it never starts on idle time.
 - `night-queue cancel <job>` drops a queued job (its waiter exits 4) or stops a running one (its waiter reports
-  "cancelled"). It also removes a file that `status` shows as `skipped` because its name can't run. To replace a job, cancel it and add the new version. Don't delete or signal the queue's files and
-  processes by hand.
+  "cancelled"). It also removes a file that `status` shows as `skipped` because its name can't run. To replace a job,
+  cancel it and add the new version. Don't delete or signal the queue's files and processes by hand.
 - Start `night-queue wait <job>` in the background as soon as you queue: in Claude Code, Bash with
   `run_in_background`; elsewhere, any background process your agent hears about when it exits. When it exits, you
   are woken with the job's rc and the last 25 lines of its log. Read them, fix what broke, and queue the next step.
@@ -238,11 +245,12 @@ chooses the window, the policy, and whether jobs may also run on idle time (and 
 | `install [--idle-check CMD] [--idle-settle D] …`, `uninstall`, `version` | setup |
 
 The queue directory holds `queue/`; `running/` (the job, plus `<job>.pid` and `<job>.cg`, which identify its
-processes: pid, start time, boot, scope, mark and cgroup); `done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end`, `-at-max-runtime`, `-cancelled` or
-`-not-started` after the rc when that applies, or `.lost.sh`); `logs/<job>.<date>_<time>.log`; `hold`, while a hold is set (an ended one may stay; it is
-ignored); `idle`, the idle check's last result; and `runner.log`, with a line for every job queued, started, ended,
-preempted and cancelled, its owner, purpose and the GPU memory in use at its start, for every hold and release, and
-for changes of the idle check's result.
+processes: pid, start time, boot, scope, mark and cgroup, and `<job>.left` for what a stop had to leave until the
+service manager answers); `done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end`, `-at-max-runtime`, `-cancelled`
+or `-not-started` after the rc when that applies, or `.lost.sh`); `logs/<job>.<date>_<time>.log`; `hold`, while a hold
+is set (an ended one may stay; it is ignored); `idle`, the idle check's last result; and `runner.log`, with a line for
+every job queued, started, ended, preempted and cancelled, its owner, purpose and the GPU memory in use at its start,
+for every hold and release, and for changes of the idle check's result.
 
 ## What a stop can reach
 The queue shares its user with everything else that user runs, so it is careful about what it signals:
@@ -263,8 +271,15 @@ The queue shares its user with everything else that user runs, so it is careful 
 - The other way round, a daemon that a job starts (a tmux server, say) is the job's, with everything later started
   from it, and is stopped with the job.
 - If a job hands its environment to the service manager (`systemctl --user import-environment`, which some desktop
-  start scripts run), every service started after that carries the mark. The queue asks the manager before it signals,
-  and then goes by the scope or the process group alone; `runner.log` says so.
+  start scripts run), every service started after that carries the mark. The queue asks the manager before it signals.
+  If the manager has the mark, that mark is never used again, and only the scope or the process group is stopped;
+  `runner.log` says so. It asks every 30 s while a job runs (with an idle check) and before each stop, so it misses a
+  mark that the manager was given and lost again in between.
+- If the manager doesn't answer within 3 s (a loaded machine), the job keeps its mark and the idle check still gets it.
+  A stop then reaches the scope or the process group, and what carried the mark when the manager last said it didn't have
+  it. Something that started since may be the job's or a service, so it isn't signalled. It isn't forgotten either:
+  `runner.log` names it, `status` shows it as `left`, no job starts, and the runner stops it as soon as the manager says
+  that the mark is the job's alone.
 - A scope that a job makes itself isn't under the queue's memory cap (`--memory-max`). Give it its own (`-p MemoryMax=`).
 
 ## Limits
