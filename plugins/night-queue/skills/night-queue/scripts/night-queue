@@ -663,7 +663,7 @@ set_aside() {
 finish_left() {
   local f b boot mark unit cg rc=0
   for f in "$Q"/running/*.left; do
-    [ -e "$f" ] || continue
+    [ -e "$f" ] || [ -L "$f" ] || continue
     b=$(basename "$f" .left) boot="" mark="" unit="" cg=""
     read -r boot mark unit cg < <(start_of "$f" 4096) || true
     if [ -n "$boot" ] && [ "$boot" != unknown ] && [ "$boot" = "$(boot_id)" ]; then
@@ -674,7 +674,7 @@ finish_left() {
         if unsure && job_left; then rc=1; continue; fi
       fi
     fi
-    rm -f -- "$f" 2>/dev/null || true
+    rm -df -- "$f" 2>/dev/null || true       # (-d: an empty directory of that name too)
   done
   return "$rc"
 }
@@ -743,6 +743,8 @@ recover_if_idle() {
 
 # job_alive <pid>: that child of the runner has not ended (a zombie has)
 job_alive() { [ "$(proc_field "$1" 1 || echo Z)" != Z ]; }
+# main_proc <pid>: that process is the one the running job's timeout process waits for
+main_proc() { [ "$(proc_field "$1" 2)" = "$CUR_PID" ]; }
 # job_over <pid>: the job aimed at has ended: its timeout process has, or nothing else of it is left
 job_over() { ! job_alive "$1" || { target_ok && ! job_left "$1"; }; }
 
@@ -755,7 +757,7 @@ TICK_PID=""
 WAIT_P=0   # bash 5.1+: wait -n -p says which child ended
 if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then WAIT_P=1; fi
 watch_job() {
-  local pid=$1 dl=$2 s who
+  local pid=$1 dl=$2 s who said=""
   JOB_RC=""
   while [ -z "$JOB_RC" ]; do
     sleep "$NQ_IDLE_POLL_S" 9>&- & TICK_PID=$!
@@ -782,12 +784,17 @@ watch_job() {
     # It can't be stopped safely: let it run (its own deadline still holds) and look again at the next tick.
     if ! target_ok; then refuse; continue; fi
     if [ "$(date +%s)" -ge $(( dl - 1 )) ]; then
-      log "$(oneline "$CUR_JOB") is already stopping at its deadline; the machine is busy, so it gets at most $(preempt_grace)s more before KILL"
-      LATE=1
+      if [ -z "$said" ]; then
+        log "$(oneline "$CUR_JOB") is already stopping at its deadline; the machine is busy, so it gets at most $(preempt_grace)s more before KILL"
+      fi
+      LATE=1 said=1
     else
       PREEMPTED=1 PREEMPT_REASON=$CHECK_REASON
     fi
     if ! stop_job "$(preempt_grace)" "$pid"; then LATE="" PREEMPTED=""; continue; fi
+    # Its main process moved out of the scope and may not be signalled yet (see vet_mark), so the timeout process goes on
+    # waiting for it: look again at the next tick. (Once it is dead, timeout is about to exit, which the wait below is for.)
+    if unsure && job_left "$pid" main_proc; then LATE="" PREEMPTED=""; continue; fi
     JOB_RC=0
     wait "$pid" || JOB_RC=$?
     # its timeout process may not have got to its own TERM yet, so the status can be the job's: it is the deadline's
@@ -1549,7 +1556,7 @@ cmd_status() {
     echo "running: $line (owner: $(header owner "$f"); purpose: $(header purpose "$f"))$(preempt_note "$line")"
   done
   for f in "$Q"/running/*.left; do
-    [ -e "$f" ] || continue
+    regular "$f" || continue
     echo "left:    $(basename "$f" .left): something that carries its mark still runs, and the service manager doesn't answer whether it is the job's; no job starts until it does"
   done
   # in the order they run

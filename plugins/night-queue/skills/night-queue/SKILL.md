@@ -279,7 +279,7 @@ The queue shares its user with everything else that user runs, so it is careful 
   A stop then reaches the scope or the process group, and what carried the mark when the manager last said it didn't have
   it. Something that started since may be the job's or a service, so it isn't signalled. It isn't forgotten either:
   `runner.log` names it, `status` shows it as `left`, no job starts, and the runner stops it as soon as the manager says
-  that the mark is the job's alone.
+  that the mark is the job's alone. If it is the job's main process, the job runs on until then, or to its deadline.
 - A scope that a job makes itself isn't under the queue's memory cap (`--memory-max`). Give it its own (`-p MemoryMax=`).
 
 ## Limits
