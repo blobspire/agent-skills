@@ -73,6 +73,8 @@ SECRET_NAME = re.compile(
     r"|id_[a-z0-9]+|kubeconfig|.*service[-_]account.*\.json|.*(credentials?|secrets?)(\.(json|ya?ml|toml|ini|txt|csv))?)$",
     re.I)
 SEVERITIES = ("blocking", "major", "minor")
+OTHER_SCALES = {"critical": "blocking", "blocker": "blocking", "high": "major", "important": "major", "medium": "major",
+                "moderate": "major", "low": "minor", "trivial": "minor", "nit": "minor", "info": "minor"}
 NOT_SECRET = re.compile(r"\.(example|sample|template)$", re.I)
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)(test_[^/]*|[^/]*(_test|\.test|\.spec)\.[^/]+|conftest\.py)$")
 CACHE = re.compile(r"(^|/)(__pycache__|\.[a-z]+_cache|\.cache|\.DS_Store|\.coverage|node_modules|.*\.pyc|.*\.egg-info)(/|$)")
@@ -1083,6 +1085,11 @@ def check_findings(path: Path) -> tuple[dict | None, str, dict]:
         elif missing := [k for k in ("title", "file", "severity", "confidence")
                          if not isinstance(f.get(k), str) or not f[k].strip()]:
             problem = f"has no {', '.join(missing)}"
+        else:
+            level = f["severity"].strip().lower()
+            f["severity"], f["confidence"] = OTHER_SCALES.get(level, level), f["confidence"].strip().lower()
+        if problem:
+            pass
         elif f["severity"] not in SEVERITIES:
             problem = 'severity must be "blocking", "major" or "minor"'
         elif f["confidence"] not in ("proven", "likely", "guess"):
@@ -1103,13 +1110,18 @@ def check_findings(path: Path) -> tuple[dict | None, str, dict]:
     return (None, "; ".join(problems), usable) if problems else (r, "", usable)
 
 
-def broken_repros(found: dict) -> str:
-    """Which repros aren't even valid bash, such as one that says `cd <fresh checkout>`."""
+def broken_repros(found: dict, env: dict) -> str:
+    """Which repros bash can't run: `cd <fresh checkout>`, or instructions in prose, whose first word is no command."""
     bad = []
     for i, f in enumerate(found["findings"]):
-        p = subprocess.run(["bash", "-n", "-c", f.get("repro") or ""], capture_output=True, text=True, errors="replace")
+        repro = f.get("repro") or ""
+        p = subprocess.run(["bash", "-n", "-c", repro], capture_output=True, text=True, errors="replace")
+        first = re.match(r"(?:\s*#.*\n|\s)*([A-Za-z][\w-]*)(?=[\s,:])", repro)
         if p.returncode:
             bad.append(f"findings[{i}]: {p.stderr.strip()[:300]}")
+        elif first and subprocess.run(["bash", "-c", 'type -- "$1"', "bash", first[1]], env=env,
+                                      capture_output=True).returncode:
+            bad.append(f"findings[{i}]: it starts with {first[1]!r}, which is not a command")
     return "\n".join(bad)
 
 
@@ -1136,9 +1148,9 @@ def review(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, 
             found, problem, usable = check_findings(report)
             if found is None:
                 stopped = Stop(NO_RESULT, f"the reviewer gave no usable report: {problem}")
-        elif broken := broken_repros(found):
+        elif broken := broken_repros(found, job.env(job.home, job.tmp)):
             with contextlib.suppress(Stop):  # the report is good as it is; this only improves it
-                job.agent(f"These repros are not valid bash:\n{broken}\nEach runs exactly as written, from the root of "
+                job.agent(f"These repros are not valid bash scripts:\n{broken}\nEach runs exactly as written, from the root of "
                           f"a new copy of the repository. Fix them in {report} and change nothing else.")
                 usable = check_findings(report)[0] or usable
     except Stop as e:

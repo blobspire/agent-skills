@@ -605,6 +605,22 @@ class Review(Case):
             self.assertEqual(code, 0, text)
             self.assertIn(output, r["findings"][0]["rerun"]["output"])
 
+    def test_a_repro_in_prose_goes_back(self) -> None:
+        good = report({"title": "x", "confidence": "proven", "repro": "# a comment\nfor i in hi; do echo $i; done"})
+        for prose in ("Load calc.py with fake controllers, then call main", "From a fresh checkout: run it"):
+            bad = report({"title": "x", "confidence": "proven", "repro": prose})
+            code, r, text = self.job("review", [bad, f"assert 'is not a command' in prompt\n{good}"])
+            self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "hi"), text)
+        code, r, text = self.job("review", [good, "sys.exit('asked again')"])  # a real script doesn't
+        self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "hi"), text)
+        self.assertNotIn("asked again", (Path(r["job"]) / "stderr.log").read_text())
+
+    def test_another_severity_scale_is_understood(self) -> None:
+        step = report({"title": "b", "severity": "medium"}, {"title": "a", "severity": "Critical", "confidence": "LIKELY"})
+        code, r, text = self.job("review", [step])
+        self.assertEqual((code, [(f["title"], f["severity"]) for f in r["findings"]]),
+                         (0, [("a", "blocking"), ("b", "major")]), text)
+
     def test_an_empty_report_must_say_what_was_checked(self) -> None:
         empty = "pathlib.Path(report).write_text('{\"findings\": []}')"
         self.assertEqual(self.job("review", [empty, empty])[0], 3)
