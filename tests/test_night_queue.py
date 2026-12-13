@@ -502,7 +502,9 @@ class NightQueue(unittest.TestCase):
         self.add("slow", "( trap '' TERM; exec sleep 300 ) &\ntrap 'sleep 2.5; exit 0' TERM\nsleep 300 & wait\n")
         self.run_window()
         overrun = time.time() - stop.replace(microsecond=0).timestamp()
-        self.assertLess(overrun, 5.5, f"ran {overrun:.1f}s past the stop with a 4s grace")
+        # 4 s of grace, up to 1 s because deadlines are whole seconds, and the runner's own time; a second full grace for
+        # what the job leaves behind makes it 7 s and more
+        self.assertLess(overrun, 6.3, f"ran {overrun:.1f}s past the stop with a 4s grace")
 
     def test_the_window_end_mark_survives_a_lost_log_line(self) -> None:
         self.open_for(4, kill_after=1)
