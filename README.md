@@ -10,6 +10,7 @@ the other agents that read the format.
 | [fresh-eyes-review](plugins/fresh-eyes-review/skills/fresh-eyes-review/SKILL.md) | Adversarial review before a change ships. Independent reviewers prove bugs by running the code, you reproduce every finding before fixing it, and the fixes are reviewed in turn until a round finds nothing blocking. |
 | [heartbeat](plugins/heartbeat/skills/heartbeat/SKILL.md) | Keeps an unattended session working for hours or days. An hourly wake-up, timed to land inside the one-hour prompt cache so it stays cheap, reads a state file, revives dead jobs, lands finished work and starts the next step. |
 | [night-queue](plugins/night-queue/skills/night-queue/SKILL.md) | One shared job queue for the agents on a machine. Jobs run one at a time in a nightly window and, with an idle check, whenever nobody needs the machine; a job stops when the window ends or someone needs the machine (then it goes back in the queue), and the agent that queued it is woken when it finishes, so it can queue a follow-up at once. For GPU runs and smoke tests of cluster jobs on a machine people also use. |
+| [offload](plugins/offload/skills/offload/SKILL.md) | Hands reviews, boilerplate, small features and questions to agents on another LLM API, such as a university cluster or a self-hosted model. Each job runs OpenCode on a throwaway clone in an OS sandbox, and returns findings with their repros re-run, or a patch with its test result. |
 | [synced-episode-viewer](plugins/synced-episode-viewer/skills/synced-episode-viewer/SKILL.md) | Builds a page that plays robot or agent episodes side by side on one clock, with per-step telemetry lanes, event spans and verdicts under each video. Ships a library, a self-test and a headless browser check. |
 
 ## Install
@@ -28,6 +29,7 @@ Or pick only the ones you want:
 /plugin install fresh-eyes-review@blobspire-skills
 /plugin install heartbeat@blobspire-skills
 /plugin install night-queue@blobspire-skills
+/plugin install offload@blobspire-skills
 /plugin install synced-episode-viewer@blobspire-skills
 ```
 
@@ -68,6 +70,9 @@ Read a skill before installing it, as you would any code you run: these tell an 
   is for, and optionally an idle check: a command, written for that machine, that says whether anyone needs it, so
   jobs also run by day while it is free. Jobs run in priority order; packing short jobs into the gap before a known
   busy time (duration-aware backfill) is a possible later addition.
+- **offload** needs an OpenAI-compatible API that streams and supports tool calls, git, Python 3.10+, and Linux 6.7+
+  or macOS. It downloads OpenCode (about 120 MB). It sends the code of the repos you allow to that API, so its config
+  lists them. The work is a weaker model's: the skill tells your agent what to check.
 - **synced-episode-viewer** needs Python with `numpy`, `Pillow` and `av` (PyAV). The browser check needs Firefox. The
   page publishes as a claude.ai Artifact or as a standalone folder for any static host.
 
@@ -80,8 +85,8 @@ Read a skill before installing it, as you would any code you run: these tell an 
 ## Contributing
 
 Issues and pull requests are welcome. `python scripts/check_repo.py` checks that the manifests agree, and
-`python -m unittest discover tests` tests that checker, agent-chrome and night-queue (the last two in
-full only on Linux). A change to a plugin's files needs a version bump in its
+`python -m unittest discover tests` tests that checker, agent-chrome, night-queue and offload (agent-chrome and
+night-queue in full only on Linux). A change to a plugin's files needs a version bump in its
 `plugin.json`, since installed copies update by version (CI checks this).
 
 MIT licensed.
