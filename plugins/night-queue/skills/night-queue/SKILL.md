@@ -43,14 +43,19 @@ The job is a script, and it runs under systemd, not in your shell:
   - Started outside it, while the machine is idle (`NIGHT_QUEUE_MODE=idle`), `NIGHT_END` is the start plus the job's
     max runtime: `add --max-runtime` (4h by default).
 - **It can be stopped at any moment.** The window's end, a cancel, and (with an idle check) someone needing the
-  machine all stop a job the same way: TERM to its processes, KILL after a grace (120 s by default). A job stopped
-  because the machine got busy goes back in the queue and later runs again from the top, so checkpoint work and
-  resume from the checkpoint, or make the job safe to rerun. A job that truly can't be interrupted by day should
-  be added with `--night-only`.
+  machine all stop a job the same way: TERM to its processes, then KILL after a grace. The grace is 120 s at the
+  window's end or on a cancel, but only 20 s when someone needs the machine. A job stopped because the machine got
+  busy goes back in the queue and later runs again from the top, so checkpoint as you go (20 s may be too short to
+  start on TERM) and resume from the checkpoint, or make the job safe to rerun. A job that truly can't be
+  interrupted by day should be added with `--night-only`.
+- **Exit 0 means done**, even when the job was being stopped at that moment: it is then recorded as ended, not put
+  back. So if your script catches TERM to save its state, make it exit non-zero afterwards. (A script that doesn't
+  catch TERM needs nothing: it dies of it, and is put back.)
 - **Background processes.** Wait for anything you start in the background. When the script exits, the runner
-  stops whatever it left running in its process group, so the next job runs alone. Don't detach (`setsid`,
-  `systemd-run`): a detached process escapes that cleanup, the deadline and a preemption, and the next job would
-  share the GPU with it.
+  stops whatever it left running, so the next job runs alone. Each job runs in its own transient systemd scope, so
+  that covers processes it detached with `setsid` too. Don't start work in other units (`systemd-run`, a service, a
+  container daemon): that escapes the cleanup, the deadline and a preemption, and the next job would share the GPU
+  with it.
 - **Outputs** go in your own run directory, never in the queue's directory.
 - **GPU memory.** Check what is free first (`nvidia-smi`): other users' processes may hold some.
 - **Size.** Keep a job to a few hours, so other agents' jobs also run, and so a preemption costs little. Split long
@@ -89,9 +94,10 @@ night-queue wait 30_job        # start this in the background, right away
     night. It exits 4 if there is no such job.
 - A job's rc, as `wait` explains it: 0 ok; "cancelled" after `night-queue cancel`; 124 or 137 marked "at the
   window's end" or "at its max runtime" when the deadline stopped it (137: it ignored TERM); 137 before the deadline
-  usually means the memory cap or the kernel's OOM killer; other values above 128 are signals; `lost` means its
-  runner died (a reboot, or the runner was killed). A lost job is recorded, not rerun; if its processes are still
-  alive, the next runner stops them before starting anything.
+  usually means the memory cap or the kernel's OOM killer; other values above 128 are signals; "not-started" means
+  systemd could not make its scope (its log has the error); `lost` means its runner died (a
+  reboot, or the runner was stopped or killed). A lost job is recorded, not rerun; if its processes are still alive,
+  the next runner stops them before starting anything.
 - Every run keeps its own log, `logs/<job>.<date>_<time>.log`, so a rerun or a run after a preemption doesn't
   overwrite the last one.
 - Only a live session can be woken. If yours may stop, write what you queued and where its log will be into your
@@ -105,14 +111,21 @@ With an idle check set (`install --idle-check`), the queue also uses the machine
   away for a minute doesn't come back to a loaded machine. Then the next job starts as soon as the last one ends,
   as long as the check keeps passing.
 - **Stopping.** While any job runs, inside the window or out, the check runs every 30 s. When it says busy, the job
-  is stopped as at the window's end (TERM to its own processes, KILL after the grace), logged as `preempted` with the
-  check's reason, and put back in the queue under its own name. It runs again at the next idle time or night.
+  is stopped (TERM to its own processes, KILL after 20 s, `NQ_PREEMPT_KILL_AFTER_S`), logged as `preempted` with the
+  check's reason, and put back in the queue under its own name. It runs again at the next idle time or night. A job
+  that ends by itself at that moment is recorded as it ended. One already stopping at its deadline isn't put back
+  either: it ends there, only with the shorter grace.
 - **Inside the window** the check applies too: a busy check starts nothing and stops a running job. There a job
   starts as soon as the check passes, unless it said busy within the settle time; then the same settle applies.
 - **Status.** `night-queue status` shows the mode, the check's last result and reason, and how far the settle has
-  got. `runner.log` records each change of the check's result, each preemption, and each start's mode.
+  got. `runner.log` records each preemption, each start's mode, and changes of the check's result: at most one every
+  5 minutes (`NQ_IDLE_LOG_S`), with a count of the changes it left out, so a check that flaps doesn't fill it.
 - The runner stays up all the time. It crosses windows, and restarts itself between jobs when its command or its
   settings change; the timer starts it again a minute after it stops for any reason.
+- **To pause the queue, hold it** (`night-queue hold`, next section). Stopping `night-queue.service` doesn't: it
+  stops the running job (recorded `lost`, not put back), and the timer starts the runner again a minute later. A hold
+  lasts up to 24 hours; run it again to extend it. A running job goes on through a hold, so cancel it if it must stop
+  too. To turn idle-time runs off for good, run `install --idle-check ''`.
 
 ### Writing an idle check (the machine's owner)
 The check is a command, run as the queue's user:
@@ -120,28 +133,32 @@ The check is a command, run as the queue's user:
   line of output is kept and logged). It is run in `$HOME` with no stdin.
 - It must finish within 20 s (`NQ_IDLE_TIMEOUT_S`). A timeout, a crash or a command that can't run counts as busy.
 - Keep it read-only: it runs every 30 s while jobs wait or run, and must never stop or signal anything itself.
-- It runs in the runner's cgroup (under systemd, `night-queue.service`), which is also the running job's, with
-  `NIGHT_QUEUE_JOB` and `NIGHT_QUEUE_JOB_PGID` set while a job runs. Use that to leave the queue's own load out:
-  count a GPU process or CPU load as busy only when it is outside that cgroup.
+- Leave out the queue's own load, or a job would preempt itself. While a job runs, the check gets
+  `NIGHT_QUEUE_JOB`, `NIGHT_QUEUE_JOB_PGID`, `NIGHT_QUEUE_JOB_UNIT` (its scope) and `NIGHT_QUEUE_JOB_CGROUP`: the exact
+  cgroup that holds that job. Count a process as busy unless its cgroup (`/proc/<pid>/cgroup`) is that one or below
+  it. Compare the whole path, not a name like `night-queue`, so a process an earlier job left behind still counts.
+  The variable is empty when no job runs, and for a job without a scope whose runner was started by hand (then go by
+  the process group).
+- When a sensor fails (a command missing, exiting non-zero, timing out, or printing something unexpected), say busy.
+  A failed sensor can't tell that nobody is there.
 - What it should look at depends on the machine: a person's recent keyboard input at the console or in a terminal,
   hardware programs (a robot driver), other users' GPU and CPU load, and the owner's own GPU work outside the
   queue. Agents' own sessions run all the time and are not a person typing; count terminal input, not processes.
 
-## Push the start back while someone works
-The night's load can starve work that is still going on when the window opens. A person driving hardware from the
-machine past the start (a real robot, whose control loop misses its deadlines on a loaded machine) is the main case.
-With a good idle check this happens by itself; without one, or when you know more than the check can see, hold the
-queue, so no job starts until they are done:
+## Hold the queue while someone works
+The queue's load can starve work that is still going on. A person driving hardware from the machine (a real robot,
+whose control loop misses its deadlines on a loaded machine) is the main case. With a good idle check this happens by
+itself. Without one past the window's start, or when you know more than the check can see (someone is setting up the
+hardware by hand, away from the computer), hold the queue, so no job starts until they are done:
 ```
 night-queue hold --until 01:30 --owner "<your session>" --reason "<one line: who is using the machine, for what>"
 night-queue release --owner "<your session>"      # once they have stopped (the robot is off)
 ```
 - Hold until a conservative estimate of when they'll stop. A hold that ends too early lets the load in while they
-  still work; one that ends late only costs the night some time, because you release it as soon as they stop.
-- `--until` is a time inside the window: this window if it is open, else the next one. So a hold always ends by the
-  window's end, and even a forgotten one can't outlive its night. A time outside the window is refused, not capped
-  (12:30 typed for 00:30 would otherwise hold the whole night); to hold the whole night, give the window's stop time.
-  A time already past is refused too.
+  still work; one that ends late only costs the queue some time, because you release it as soon as they stop.
+- `--until` is the next time the clock shows that time, by day or by night, so within the next 24 hours. `hold`
+  prints when that is and how far off. Read it: 12:30 typed for 00:30 holds the whole night. `hold` adds a note when
+  a hold covers a whole window, but doesn't refuse it.
 - A hold stops every start until its time, idle-time starts included: one set at 18:00 until 01:30 keeps the queue
   idle from 18:00.
 - Run `hold` again to move the time, later or earlier. Any agent can move or release a hold; `hold` prints the one it
@@ -173,15 +190,21 @@ chooses the window, the policy, and whether jobs may also run on idle time (and 
   - writes `night-queue.service`, with the memory cap and nice 10 (and no start timeout with an idle check).
 - `--idle-check` runs the check once and shows its answer; a command that can't run is refused. `--idle-check ''`
   removes it, back to the window only.
+- **Setting an idle check for the first time changes what the jobs already queued may do.** They were queued for the
+  night, and now any that wasn't added with `--night-only` may run by day as well. `install` lists them. Tell their
+  owners, or cancel one and add it again with `--night-only`.
 - Run `install` again with any flag to change that setting; the others are kept, including hand edits to the
   config's `NQ_POLL_S`, `NQ_MIN_LEFT_S` (no job starts in the window with less than this left, 600 s),
   `NQ_KILL_AFTER_S` (TERM to KILL, 120 s), `NQ_IDLE_POLL_S` (how often the check runs, 30 s), `NQ_IDLE_TIMEOUT_S`
-  (20 s) and `NQ_MAX_RUNTIME_S` (the default max runtime outside the window, 14400 s). Run it again after this plugin
-  updates, to install the new version; a runner that is up picks it up between jobs. It records the PATH of the
-  shell you run it from, so run it from a shell whose PATH jobs (and the check) should get.
+  (20 s), `NQ_MAX_RUNTIME_S` (the default max runtime outside the window, 14400 s), `NQ_PREEMPT_KILL_AFTER_S` (TERM to
+  KILL when someone needs the machine, 20 s; never more than `NQ_KILL_AFTER_S`), `NQ_IDLE_LOG_S` (300 s) and
+  `NQ_JOB_SCOPE` (`auto`, or `off` to track jobs by process group only). Run it again after you edit `NQ_KILL_AFTER_S`
+  (the service's stop timeout follows it) and after this plugin updates, to install the new version; a runner that is
+  up picks it up between jobs. It records the PATH of the shell you run it from, so run it from a shell whose PATH
+  jobs (and the check) should get.
 - It needs Linux with a systemd user session and lingering on (otherwise the timer stops when the user logs out;
-  `install` warns you). It also needs bash 4.4+, GNU (or uutils) `date`, `find`, `awk` and `cmp`, `flock` and
-  `timeout`.
+  `install` warns you). It also needs bash 4.4+, GNU (or uutils) `date`, `find`, `awk`, `cmp`, `ps`, `flock` and
+  `timeout`, and cgroup v2 for the jobs' scopes.
 - `night-queue uninstall` removes the timer and the service. It keeps the settings, the command and the queue. With
   an idle check the runner stays up until `systemctl --user stop night-queue.service`.
 
@@ -192,7 +215,7 @@ chooses the window, the policy, and whether jobs may also run on idle time (and 
 | `add <script> --owner W --purpose P [--needs N] [--priority NN] [--name X] [--max-runtime D] [--night-only]` | queue a job |
 | `wait <job>` | block until the job ends, then print its rc, any preemptions, and the end of its log |
 | `cancel <job>` | drop a queued job, or stop a running one |
-| `hold --until HH:MM --owner W --reason R` | start no job before then (run it again to move the time) |
+| `hold --until HH:MM --owner W --reason R` | start no job before then, within 24 h (run it again to move the time) |
 | `release [--owner W]` | clear the hold |
 | `status` | window, mode, idle check, policy, timer, any hold, running and queued jobs, recent log |
 | `window [--at [YYYY-MM-DD] HH:MM]` | whether a time is inside the window, and when jobs stop |
@@ -200,12 +223,21 @@ chooses the window, the policy, and whether jobs may also run on idle time (and 
 | `run` | the runner (the timer starts it; inside the window, or with an idle check, you can start it with `systemctl --user start --no-block night-queue.service`) |
 | `install [--idle-check CMD] [--idle-settle D] …`, `uninstall`, `version` | setup |
 
-The queue directory holds `queue/`; `running/` (the job, plus `<job>.pid`, which identifies its processes);
-`done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end`, `-at-max-runtime` or `-cancelled` after the rc when that
-applies, or `.lost.sh`); `logs/<job>.<date>_<time>.log`; `hold`, while a hold is set (an ended one may stay; it is
+The queue directory holds `queue/`; `running/` (the job, plus `<job>.pid` and `<job>.cg`, which identify its
+processes); `done/<job>.<date>_<time>.rc<N>.sh` (with `-at-window-end`, `-at-max-runtime`, `-cancelled` or
+`-not-started` after the rc when that applies, or `.lost.sh`); `logs/<job>.<date>_<time>.log`; `hold`, while a hold is set (an ended one may stay; it is
 ignored); `idle`, the idle check's last result; and `runner.log`, with a line for every job queued, started, ended,
 preempted and cancelled, its owner, purpose and the GPU memory in use at its start, for every hold and release, and
-for every change of the idle check's result.
+for changes of the idle check's result.
+
+## What a stop can reach
+The queue shares its user with everything else that user runs, so it is careful about what it signals:
+- It signals only the processes in the scope it made for that job, or, for a job without a scope, those in the process
+  group it started. It never goes by a process's name.
+- It checks this again before every signal: the scope carries the queue's and the job's name, the cgroup is the one
+  the job itself recorded, and that cgroup doesn't hold the runner. If a check fails, it signals nothing and
+  `runner.log` says `refusing to stop <job>` and why. The job then runs to its own deadline, and no other job starts
+  until it has ended.
 
 ## Limits
 - One job at a time. Small jobs aren't packed beside a big one.
@@ -214,8 +246,11 @@ for every change of the idle check's result.
 - The idle check is only as good as what it looks at. A person it can't see (someone at the hardware who isn't on
   the computer) gets no protection from it; a hold covers what you know and it doesn't.
 - A preempted job reruns from the top. Only its own checkpoints save the work it did.
-- If a job ends by itself in the instant the check turns busy, it can be put back and run again; jobs that are safe
-  to rerun don't care.
+- The queue's own files are regular files. A FIFO, a device or a link under one of their names is ignored or refused,
+  never read, and only a bounded part of a file is read. `runner.log` is the exception: it may be a link to a regular
+  file, and `wait` reads all of it.
+- Without a systemd user manager or cgroup v2 (or with `NQ_JOB_SCOPE=off`), a job has no scope and is tracked by its
+  process group: a process it detaches with `setsid` then escapes every stop. `runner.log` says so.
 - While the runner works, `systemctl --user is-active night-queue.service` prints `activating`, not `active` (it is
   a oneshot service).
 - Owner and purpose are what each agent says. They make a record, not access control: the queue runs whatever the
