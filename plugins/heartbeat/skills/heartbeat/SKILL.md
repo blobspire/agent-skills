@@ -38,11 +38,11 @@ Each firing may come after a context compaction, so the prompt carries everythin
    definition of done, the current phase, each running job with its log path and its exact resume command, what is
    waiting on what, and decisions already made.
 2. **The checklist:**
-   1. Check whether the machine rebooted since the last wake (`uptime -s`). A reboot kills background jobs and the
-      session's own schedule.
+   1. Check whether the machine rebooted since the last wake (`uptime -s`; on macOS `sysctl -n kern.boottime`). A
+      reboot kills background jobs and the session's own schedule.
    2. Check each job: is it alive, and is its log advancing? Relaunch a dead one with the resume command from the
       state file. A waiter the harness killed isn't a killed job: read the job's own log before relaunching.
-   3. Land finished work: collect results, commit, push.
+   3. Land finished work: collect results and commit. Push only if the user said to.
    4. If nothing is running and work remains, start the next step. If you are waiting, confirm a waiter is armed.
    5. Update the state file.
 3. **The standing rules** the run must keep: what not to touch, the budget, when to stop and ask.
