@@ -1207,6 +1207,15 @@ class NightQueue(unittest.TestCase):
     def child_pid(self, child: Path) -> int:
         self.wait_until(lambda: child.exists() and text(child).strip(), 15, "the job never started its child")
         pid = int(text(child))
+
+        def detached() -> bool:
+            try:
+                return os.getsid(pid) == pid
+            except ProcessLookupError:
+                return True                                       # it has already ended
+
+        # the job writes the pid before setsid has run, and until then the child is still in the job's process group
+        self.wait_until(detached, 15, "the job's child never got a session of its own")
         # if a test fails with it still alive, stop it: only this pid, and only while it is still that sleep
         self.addCleanup(lambda: alive(pid) and "sleep 600" in Path(f"/proc/{pid}/cmdline").read_bytes()
                         .replace(b"\0", b" ").decode() and os.kill(pid, signal.SIGKILL))
