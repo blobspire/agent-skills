@@ -1,17 +1,28 @@
-"""Tests for plugins/night-queue/skills/night-queue/scripts/night-queue.
+r"""Tests for plugins/night-queue/skills/night-queue/scripts/night-queue.
 
 They run the real script against a throwaway HOME and config, with windows a few seconds long around the current
-time, so the runner's order, polling, deadline, lock, recovery and the waiter are exercised end to end. Linux only
-(GNU date, flock, timeout); standard library only. About three minutes in all.
+time, so the runner's order, polling, deadline, lock, recovery and the waiter are exercised end to end; a stub idle
+check, whose answer a file sets, drives idle-time runs and preemption. StopTargets checks what a stop may signal with
+`kill` replaced by a printed line. Linux only (GNU date, flock, timeout); standard library only. About seven minutes in
+all.
+
+The end-to-end tests start and stop real processes as you. On a machine where that matters, run them in a PID namespace
+without the session bus, where a wrong signal can reach nothing outside (only the tests that need scopes are skipped):
+  bwrap --ro-bind / / --dev /dev --tmpfs /tmp --tmpfs /run --proc /proc --unshare-user --unshare-pid --die-with-parent \
+    python3 -m unittest tests.test_night_queue
 """
 from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import functools
 import os
+import re
 import resource
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,11 +32,42 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 NQ = REPO / "plugins" / "night-queue" / "skills" / "night-queue" / "scripts" / "night-queue"
-NEEDED = ("bash", "flock", "timeout", "date", "find", "awk")
+NEEDED = ("bash", "flock", "timeout", "date", "find", "awk", "ps")
 
 
 def hms(t: dt.datetime) -> str:
     return t.strftime("%H:%M:%S")
+
+
+@functools.lru_cache(maxsize=None)
+def scopes_usable() -> bool:
+    """A systemd user manager that can make transient scopes (not on most CI runners, nor in a sandbox without the
+    session bus). Asked only by the tests that use it, so importing this file makes no unit."""
+    if not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+        return False
+    try:
+        return subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"],
+                              capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def text(path: Path, limit: int = 1 << 20) -> str:
+    """The start of a regular file, at most `limit` bytes. Never anything else: a device or a FIFO (these tests make
+    some) would be read without end, or block."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    with open(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise AssertionError(f"{path} is not a regular file")
+        return f.read(limit).decode(errors="replace")
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return text(Path(f"/proc/{pid}/stat")).rsplit(") ", 1)[1].split()[0] != "Z"
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in NEEDED),
@@ -40,13 +82,18 @@ class NightQueue(unittest.TestCase):
         self.env = {**os.environ, "HOME": str(self.home), "NIGHT_QUEUE_CONFIG": str(self.cfg),
                     "NIGHT_QUEUE_WAIT_POLL_S": "1", "NIGHT_QUEUE_SYSTEMD_DIR": str(self.tmp / "units"),
                     "NIGHT_QUEUE_BIN_DIR": str(self.tmp / "bin")}
-        self.env.pop("NIGHT_QUEUE_OWNER", None)
+        for var in ("NIGHT_QUEUE_OWNER", "NIGHT_QUEUE_JOB_MARK"):    # (the mark: this suite may itself run as a job)
+            self.env.pop(var, None)
         self.procs: list[subprocess.Popen] = []
 
     def tearDown(self) -> None:
         for p in self.procs:
             if p.poll() is None:
-                p.kill()
+                p.terminate()                 # a runner stops its job on TERM; a runner with an idle check stays up
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
             p.communicate()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -84,7 +131,7 @@ class NightQueue(unittest.TestCase):
 
     def log(self) -> str:
         p = self.q / "runner.log"
-        return p.read_text() if p.exists() else ""
+        return text(p) if p.is_file() else ""
 
     def run_window(self, timeout: float = 60) -> None:
         self.nq("run", timeout=timeout)
@@ -147,7 +194,7 @@ class NightQueue(unittest.TestCase):
         self.assertIn("owner: tester; purpose: test first", log)
         done = sorted(p.name for p in (self.q / "done").iterdir())
         self.assertTrue(any(n.startswith(f"{a}.") and n.endswith(".rc3.sh") for n in done), done)
-        out = next((self.q / "logs").glob(f"{b}.*.log")).read_text()
+        out = text(next((self.q / "logs").glob(f"{b}.*.log")))
         self.assertIn(f"cwd={self.home}", out)
         self.assertIn(f"job={b}", out)
         self.assertRegex(out, r"end=\d{10}")
@@ -170,7 +217,7 @@ class NightQueue(unittest.TestCase):
         self.run_window()
         self.assertLess(time.monotonic() - t0, 20)
         self.assertIn(f"end {name} rc 124 at-window-end", self.log())
-        child = int(pidfile.read_text())
+        child = int(text(pidfile))
         time.sleep(0.5)
         with self.assertRaises(ProcessLookupError):
             os.kill(child, 0)
@@ -210,7 +257,7 @@ class NightQueue(unittest.TestCase):
         later = self.add("next", f'kill -0 "$(cat {pidfile})" 2>/dev/null && echo bg-ALIVE || echo bg-gone\n',
                          "--priority", "20")
         self.run_window()
-        self.assertIn("bg-gone", next((self.q / "logs").glob(f"{later}.*.log")).read_text())
+        self.assertIn("bg-gone", text(next((self.q / "logs").glob(f"{later}.*.log"))))
         self.assertIn("stopped what 10_leaves left running in the background", self.log())
 
     def test_a_child_that_ignores_term_is_killed_at_the_window_end(self) -> None:
@@ -221,7 +268,7 @@ class NightQueue(unittest.TestCase):
         self.assertIn(f"end {name} rc 124 at-window-end", self.log())
         time.sleep(0.5)
         with self.assertRaises(ProcessLookupError):
-            os.kill(int(pidfile.read_text()), 0)
+            os.kill(int(text(pidfile)), 0)
 
     def test_a_kill_before_the_window_end_is_not_blamed_on_it(self) -> None:
         self.open_for(20)
@@ -237,7 +284,7 @@ class NightQueue(unittest.TestCase):
         self.open_for(8)
         name = self.add("reader", 'read -r x; echo "read rc $?"\n')
         self.run_window()
-        self.assertIn("read rc 1", next((self.q / "logs").glob(f"{name}.*.log")).read_text())
+        self.assertIn("read rc 1", text(next((self.q / "logs").glob(f"{name}.*.log"))))
 
     def test_the_shebang_is_kept_with_its_flags_and_other_languages_run(self) -> None:
         self.open_for(8)
@@ -245,10 +292,10 @@ class NightQueue(unittest.TestCase):
         py = self.add("py", "#!/usr/bin/env python3\nimport sys\nprint('python', sys.version_info[0])\n")
         self.run_window()
         self.assertIn(f"end {strict} rc 1", self.log())
-        self.assertNotIn("kept-going", next((self.q / "logs").glob(f"{strict}.*.log")).read_text())
+        self.assertNotIn("kept-going", text(next((self.q / "logs").glob(f"{strict}.*.log"))))
         self.assertIn(f"end {py} rc 0", self.log())
-        self.assertIn("python 3", next((self.q / "logs").glob(f"{py}.*.log")).read_text())
-        self.assertTrue(next((self.q / "done").glob(f"{py}.*.sh")).read_text().startswith(
+        self.assertIn("python 3", text(next((self.q / "logs").glob(f"{py}.*.log"))))
+        self.assertTrue(text(next((self.q / "done").glob(f"{py}.*.sh"))).startswith(
             "#!/usr/bin/env python3\n# owner: tester\n"))
 
     def test_running_the_same_job_again_keeps_both_logs(self) -> None:
@@ -264,17 +311,44 @@ class NightQueue(unittest.TestCase):
         self.assertEqual(len(list((self.q / "logs").glob("50_retry.*.log"))), 2)
         self.assertEqual(len(list((self.q / "done").glob("50_retry.*.rc1.sh"))), 2)
 
-    def test_an_odd_file_name_runs_and_does_not_stall_the_queue(self) -> None:
+    def test_an_odd_file_name_is_not_started_and_does_not_stall_the_queue(self) -> None:
+        """`add` refuses such a name. A job under it has no scope of that name, and could not be stopped."""
         self.open_for(8)
         (self.q / "queue").mkdir(parents=True)
-        (self.q / "queue" / "10_a\nb.sh").write_text("echo odd\n")
+        ran, odd = self.tmp / "ran", [self.q / "queue" / n for n in ("10_a\nb.sh", "11_a b.sh")]
+        for path in odd:
+            path.write_text(f"touch {ran}\n")
         good = self.add("good", "echo good-ran\n", "--priority", "60")
         t0 = time.monotonic()
         self.run_window()
         self.assertLess(time.monotonic() - t0, 15)
-        self.assertIn("end 10_a; b rc 0", self.log())     # the name can't start a line of its own in the log
-        self.assertNotIn("\nb rc 0", self.log())
+        self.assertFalse(ran.exists())
+        for path, shown in zip(odd, ("10_a; b.sh", "11_a b.sh")):   # the name can't start a line of its own in the log
+            self.assertTrue(path.exists(), "a file that isn't started stays where it is")
+            self.assertEqual(self.log().count(f"not starting {shown}: job names use"), 1)
+        self.assertNotIn("\nb", self.log())
         self.assertIn(f"end {good} rc 0", self.log())
+        status = self.nq("status").stdout
+        self.assertIn("skipped: $'10_a\\nb' ", status)           # quoted, so it can be pasted into a cancel
+        self.assertIn("night-queue cancel 11_a\\ b removes it", status)
+        self.assertNotIn("queued:  1", status)
+        for path in odd:
+            self.nq("cancel", path.name.removesuffix(".sh"))
+            self.assertFalse(path.exists())
+        self.assertEqual(self.nq("cancel", "../11_a b", check=False).returncode, 2)
+
+    def test_a_name_with_letters_only_some_locales_know_is_refused(self) -> None:
+        have = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().split()
+        if "en_us.utf8" not in have:
+            self.skipTest("no en_US.UTF-8 locale")
+        self.open_for(60)
+        for var in ("LC_ALL", "LC_COLLATE", "LC_CTYPE"):
+            self.env.pop(var, None)
+        self.env["LANG"] = "en_US.UTF-8"                          # there, [a-z] takes in an e with an accent
+        r = self.nq("add", str(self.job("x", "true\n")), "--owner", "t", "--purpose", "p", "--name", "r\u00e9sum\u00e9",
+                    check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("job names use letters", r.stderr)
 
     def test_an_entry_that_cannot_be_moved_is_skipped_without_spinning(self) -> None:
         self.open_for(6)
@@ -287,8 +361,46 @@ class NightQueue(unittest.TestCase):
         finally:
             (self.q / "running").chmod(0o755)
         cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
-        self.assertEqual(self.log().count(f"could not move {name}.sh into running/; skipping it tonight"), 1)
+        # it waits 1, 2, 4 s between tries: longer each time
+        tries = self.log().count(f"could not move {name}.sh into running/; skipping it until")
+        self.assertGreaterEqual(tries, 2, self.log())
+        self.assertLessEqual(tries, 4, self.log())
         self.assertLess(cpu, 3.0, "the runner spun on an entry it could not move")
+
+    def test_a_job_that_could_not_be_moved_is_tried_again(self) -> None:
+        self.idle_setup(settle=1, poll=2)
+        ran = self.tmp / "ran"
+        first = self.add("a", f"echo a >> {ran}\n")
+        (self.q / "running").chmod(0o555)
+        runner = self.start("run")
+        try:
+            self.wait_for_log(f"could not move {first}.sh", 15)
+            self.assertRegex(self.nq("status").stdout, rf"skipped: {first} .*could not be moved into running/; skipping it until")
+        finally:
+            (self.q / "running").chmod(0o755)
+        self.wait_for_log(f"end {first} rc 0", 15)                # once running/ can be written, without a restart
+        self.assertNotIn("skipped:", self.nq("status").stdout)
+        # a file that was cancelled and added again is another file: the old one's wait doesn't hold it back, and its own
+        # waits start small again
+        second = self.add("b", "echo never\n")
+
+        def tries() -> int:
+            return self.log().count(f"could not move {second}.sh")
+
+        (self.q / "running").chmod(0o555)
+        try:
+            for n in range(1, 5):                                 # 2, 4, 8 and then 16 s
+                self.wait_until(lambda: tries() >= n, 20, f"try {n}")
+            self.nq("cancel", second)
+            t0 = time.monotonic()
+            self.assertEqual(self.add("b", f"echo b >> {ran}\n"), second)
+            self.wait_until(lambda: tries() >= 6, 12, "two tries of the new file")    # at once, and 2 s later
+            self.assertLess(time.monotonic() - t0, 9)
+        finally:
+            (self.q / "running").chmod(0o755)
+        self.wait_for_log(f"end {second} rc 0", 15)
+        self.assertEqual(text(ran), "a\nb\n")
+        self.stop(runner)
 
     def test_a_hung_nvidia_smi_does_not_hold_up_the_job(self) -> None:
         fake = self.tmp / "fakebin"
@@ -350,12 +462,12 @@ class NightQueue(unittest.TestCase):
         self.add("a", f"echo $$ > {pidfile}\nsleep 300\n", "--priority", "10")
         runner = self.start("run")
         for _ in range(50):
-            if pidfile.exists() and pidfile.read_text().strip():
+            if pidfile.exists() and text(pidfile).strip():
                 break
             time.sleep(0.2)
         runner.send_signal(signal.SIGKILL)
         runner.wait(timeout=10)
-        job_pid = int(pidfile.read_text())
+        job_pid = int(text(pidfile))
         os.kill(job_pid, 0)                               # the job outlived its runner
         self.nq("status")
         self.assertNotIn("end 10_a rc lost", self.log())  # status leaves a live job alone
@@ -363,7 +475,7 @@ class NightQueue(unittest.TestCase):
         self.start("run")
         self.assertIn("ended rc 0", self.nq("wait", later, timeout=40).stdout)
         self.assertIn("stopping 10_a: still running, but its runner died", self.log())
-        self.assertIn("a-gone", next((self.q / "logs").glob(f"{later}.*.log")).read_text())
+        self.assertIn("a-gone", text(next((self.q / "logs").glob(f"{later}.*.log"))))
 
     def test_a_runner_stopped_by_a_signal_stops_its_job(self) -> None:
         self.open_for(25)
@@ -371,14 +483,14 @@ class NightQueue(unittest.TestCase):
         self.add("a", f"echo $$ > {pidfile}\nsleep 300\n")
         runner = self.start("run")
         for _ in range(50):
-            if pidfile.exists() and pidfile.read_text().strip():
+            if pidfile.exists() and text(pidfile).strip():
                 break
             time.sleep(0.2)
         runner.send_signal(signal.SIGTERM)
         runner.wait(timeout=10)
         time.sleep(0.5)
         with self.assertRaises(ProcessLookupError):
-            os.kill(int(pidfile.read_text()), 0)
+            os.kill(int(text(pidfile)), 0)
         self.assertIn("runner stopped by a signal while 50_a ran", self.log())
         self.assertIn("end 50_a rc lost", self.log())
         self.assertTrue(list((self.q / "done").glob("50_a.*.lost.sh")))
@@ -390,7 +502,9 @@ class NightQueue(unittest.TestCase):
         self.add("slow", "( trap '' TERM; exec sleep 300 ) &\ntrap 'sleep 2.5; exit 0' TERM\nsleep 300 & wait\n")
         self.run_window()
         overrun = time.time() - stop.replace(microsecond=0).timestamp()
-        self.assertLess(overrun, 5.5, f"ran {overrun:.1f}s past the stop with a 4s grace")
+        # 4 s of grace, up to 1 s because deadlines are whole seconds, and the runner's own time; a second full grace for
+        # what the job leaves behind makes it 7 s and more
+        self.assertLess(overrun, 6.3, f"ran {overrun:.1f}s past the stop with a 4s grace")
 
     def test_the_window_end_mark_survives_a_lost_log_line(self) -> None:
         self.open_for(4, kill_after=1)
@@ -428,7 +542,7 @@ class NightQueue(unittest.TestCase):
         self.open_for(6)
         name = self.add("fds", "[ -e /proc/self/fd/9 ] && echo has-fd-9 || echo no-fd-9\n")
         self.run_window()
-        self.assertIn("no-fd-9", next((self.q / "logs").glob(f"{name}.*.log")).read_text())
+        self.assertIn("no-fd-9", text(next((self.q / "logs").glob(f"{name}.*.log"))))
 
     def test_a_runner_waits_out_a_brief_lock(self) -> None:
         self.open_for(8)
@@ -456,8 +570,8 @@ class NightQueue(unittest.TestCase):
         other = subprocess.Popen(["setsid", "sleep", "120"])
         self.procs.append(other)
         time.sleep(0.3)
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        start = Path(f"/proc/{other.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+        boot = text(Path("/proc/sys/kernel/random/boot_id")).strip()
+        start = text(Path(f"/proc/{other.pid}/stat")).rsplit(") ", 1)[1].split()[19]
         (self.q / "running").mkdir(parents=True)
         for name, record in [("wrong_start", f"{other.pid} {int(start) + 7} {boot}"),
                              ("wrong_boot", f"{other.pid} {start} 00000000-0000-0000-0000-000000000000")]:
@@ -615,9 +729,9 @@ class NightQueue(unittest.TestCase):
         self.assertIn("policy: lab research only", first.stdout)
         self.assertIn("night-queue wait 50_ok", first.stdout)
         self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "p", check=False).returncode, 2)
-        text = (self.q / "queue" / "50_ok.sh").read_text()
-        self.assertIn("# owner: me\n# purpose: p\n# needs: cpu, 1 min\n", text)
-        self.assertTrue(text.endswith("echo ok\n"))
+        queued = text(self.q / "queue" / "50_ok.sh")
+        self.assertIn("# owner: me\n# purpose: p\n# needs: cpu, 1 min\n", queued)
+        self.assertTrue(queued.endswith("echo ok\n"))
         status = self.nq("status").stdout
         self.assertIn("queued:  50_ok (owner: me; purpose: p)", status)
         self.assertIn("policy:  lab research only", status)
@@ -632,17 +746,17 @@ class NightQueue(unittest.TestCase):
         for line in self.log().splitlines():
             if needle in line:
                 return dt.datetime.fromisoformat(line.split(" ", 1)[0]).timestamp()
-        self.fail(f"{needle!r} is not in runner.log:\n{self.log()}")
+        self.fail(f"{needle!r} is not in runner.log (its end):\n{self.log()[-4000:]}")
 
     def wait_for_log(self, needle: str, seconds: float = 10) -> None:
         for _ in range(int(seconds * 10)):
             if needle in self.log():
                 return
             time.sleep(0.1)
-        self.fail(f"{needle!r} did not appear in runner.log:\n{self.log()}")
+        self.fail(f"{needle!r} did not appear in runner.log (its end):\n{self.log()[-4000:]}")
 
     def held_until(self) -> int:
-        return int(next(ln.split()[1] for ln in (self.q / "hold").read_text().splitlines() if ln.startswith("until ")))
+        return int(next(ln.split()[1] for ln in text(self.q / "hold").splitlines() if ln.startswith("until ")))
 
     def test_a_held_runner_starts_jobs_once_the_hold_ends_with_the_same_deadline(self) -> None:
         self.open_for(12)
@@ -661,7 +775,7 @@ class NightQueue(unittest.TestCase):
         self.assertGreaterEqual(self.logged_at(f"start {name}"), until.timestamp())
         self.assertIn(f"hold over (it ended at {until:%a %F %H:%M:%S}); jobs may start now", self.log())
         self.assertIn(f"end {name} rc 0", self.log())
-        self.assertIn(f"end={end}", next((self.q / "logs").glob(f"{name}.*.log")).read_text())
+        self.assertIn(f"end={end}", text(next((self.q / "logs").glob(f"{name}.*.log"))))
         self.assertEqual(self.log().count("held: "), 1)                  # logged once, not every poll
         self.assertNotIn("hold:", self.nq("status").stdout.split("--- runner.log")[0])  # an ended hold isn't shown
 
@@ -736,29 +850,30 @@ class NightQueue(unittest.TestCase):
         self.assertNotIn(f"start {name}", self.log())
         self.assertIn("window over; 1 job(s) wait", self.log())
 
-    def test_hold_times_resolve_inside_the_window(self) -> None:
+    def test_hold_times_are_the_next_time_the_clock_shows_them(self) -> None:
         now = dt.datetime.now().replace(microsecond=0)
         start, stop = now + dt.timedelta(hours=1), now + dt.timedelta(hours=2)
         self.window(hms(start), hms(stop))   # opens in an hour
-        # a time outside the window is refused, whether it is before the opening, after the end, or earlier today
-        for outside in (now + dt.timedelta(minutes=30), now + dt.timedelta(hours=3), now - dt.timedelta(hours=1)):
-            with self.subTest(until=hms(outside)):
-                r = self.hold(outside, check=False)
-                self.assertEqual(r.returncode, 2)
-                self.assertIn(f"is outside the window; give a time inside it, or --until {hms(stop)}",
-                              r.stderr.replace(f" ({hms(start)}-{hms(stop)})", ""))
-        r = self.hold(start, check=False)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("is when the window opens", r.stderr)
-        self.assertFalse((self.q / "hold").exists())
-        self.hold(now + dt.timedelta(minutes=90))
+        # by day too, before the window opens: the fallback for someone at work whom an idle check can't see
+        out = self.hold(now + dt.timedelta(minutes=30)).stdout
+        self.assertEqual(self.held_until(), int((now + dt.timedelta(minutes=30)).timestamp()))
+        self.assertRegex(out, r"\(in 0h(30|29)m\)")               # rounded down, and a second may have passed
+        self.assertIn("after it, jobs start in the next window", out)
+        self.assertNotIn("note:", out)
+        # inside the window, as before
+        out = self.hold(now + dt.timedelta(minutes=90)).stdout
         self.assertEqual(self.held_until(), int((now + dt.timedelta(minutes=90)).timestamp()))
+        self.assertIn("jobs still stop at", out)
+        self.assertNotIn("note:", out)
         self.hold(stop)
         self.assertEqual(self.held_until(), int(stop.timestamp()))
-        self.open_for(60)
-        r = self.hold(dt.datetime.now() - dt.timedelta(seconds=20), check=False)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("has already passed in this window", r.stderr)
+        # past the window's end: it holds the whole window, and says so
+        out = self.hold(now + dt.timedelta(hours=3)).stdout
+        self.assertEqual(self.held_until(), int((now + dt.timedelta(hours=3)).timestamp()))
+        self.assertIn(f"note: it holds the whole window from {start:%a %F %H:%M:%S}", out)
+        # a time already past today is tomorrow's
+        self.hold(now - dt.timedelta(hours=1))
+        self.assertEqual(self.held_until(), int((now + dt.timedelta(hours=23)).timestamp()))
         for args in (["--until", "24:00", "--owner", "o", "--reason", "r"],
                      ["--until", "7:50", "--owner", "o", "--reason", "r"],
                      ["--owner", "o", "--reason", "r"],
@@ -801,16 +916,1131 @@ class NightQueue(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("is a directory", r.stderr)
 
+    # -- the idle check --------------------------------------------------------------------------------------------
+    def idle_setup(self, *, open_for: int | None = None, settle: int = 1, state: str = "idle",
+                   check: str | None = None, preempt_grace: int = 1, log_every: int = 0, extra: str = "",
+                   **kw) -> None:
+        """Settings with a stub idle check. Its answer is the word in self.machine: idle (exit 0), hang, crash, or
+        anything else (busy, exit 1). Without open_for, the window opens in two hours, so the runner is in idle mode."""
+        self.machine = self.tmp / "machine"
+        self.set_machine(state)
+        self.checks = self.tmp / "checks.log"
+        stub = self.tmp / "idle-check"
+        stub.write_text("#!/bin/bash\n"
+                        f'echo "$(date +%s) mark=${{NIGHT_QUEUE_RUNNING_MARK:-}} own=${{NIGHT_QUEUE_JOB_MARK:-}} '
+                        f'job=${{NIGHT_QUEUE_JOB:-}} pgid=${{NIGHT_QUEUE_JOB_PGID:-}} '
+                        f'cg=${{NIGHT_QUEUE_JOB_CGROUP:-}}" >> {self.checks}\n'
+                        f's=$(cat {self.machine})\n'
+                        'case $s in\n'
+                        '  idle) echo "nobody around"; exit 0 ;;\n'
+                        '  hang) sleep 300 ;;\n'
+                        '  crash) kill -HUP $$ ;;\n'
+                        '  silent) exit 3 ;;\n'
+                        '  *) echo "someone is $s"; exit 1 ;;\n'
+                        'esac\n')
+        stub.chmod(0o755)
+        if open_for is None:
+            now = dt.datetime.now()
+            self.window(hms(now + dt.timedelta(hours=2)), hms(now + dt.timedelta(hours=3)), **kw)
+        else:
+            self.open_for(open_for, **kw)
+        with self.cfg.open("a") as f:
+            f.write(f"NQ_IDLE_CHECK={shlex.quote(check or str(stub))}\nNQ_IDLE_SETTLE_S={settle}\nNQ_IDLE_POLL_S=1\n"
+                    f"NQ_IDLE_TIMEOUT_S=2\nNQ_PREEMPT_KILL_AFTER_S={preempt_grace}\nNQ_IDLE_LOG_S={log_every}\n{extra}")
+
+    def set_machine(self, state: str) -> None:
+        tmp = self.machine.with_suffix(".tmp")
+        tmp.write_text(state + "\n")
+        tmp.replace(self.machine)
+
+    def stop(self, runner: subprocess.Popen) -> None:
+        runner.send_signal(signal.SIGTERM)
+        runner.wait(timeout=20)
+
+    def wait_until(self, what, seconds: float = 15, why: str = "") -> None:
+        for _ in range(int(seconds * 10)):
+            if what():
+                return
+            time.sleep(0.1)
+        self.fail(f"timed out: {why}\nrunner.log (its end):\n{self.log()[-4000:]}")
+
+    def job_log(self, name: str) -> str:
+        return "".join(text(p) for p in sorted((self.q / "logs").glob(f"{name}.*.log")))
+
+    def test_without_an_idle_check_nothing_changes_outside_the_window(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=2)), hms(now + dt.timedelta(hours=3)))
+        r = self.nq("add", str(self.job("early", "echo should-not-run\n")), "--owner", "t", "--purpose", "p",
+                    "--max-runtime", "1h")
+        self.assertIn("it runs in the next window", r.stdout)
+        self.run_window(timeout=20)
+        self.assertIn("outside the window", self.log())
+        self.assertNotIn("idle check", self.log())
+        status = self.nq("status").stdout
+        self.assertIn("mode:    off: no idle check is set", status)
+        self.assertNotIn("idle:", status)
+
+    def test_an_idle_machine_starts_a_job_only_after_the_settle_time(self) -> None:
+        self.idle_setup(settle=3)
+        name = self.add("idle", 'echo "mode=$NIGHT_QUEUE_MODE end=$NIGHT_END start=$(date +%s)"\n',
+                        "--max-runtime", "1h")
+        runner = self.start("run")
+        self.wait_for_log(f"end {name} rc 0", 20)
+        self.assertIn("outside the window", self.log().splitlines()[1])          # runner up, in idle mode
+        settled_after = self.logged_at(f"start {name}") - self.logged_at("idle check: idle (nobody around)")
+        self.assertGreaterEqual(settled_after, 2, self.log())                    # 3 s, less the log's rounding
+        self.assertIn("if it stays idle", self.log())
+        self.assertIn("idle mode", self.log())
+        out = self.job_log(name)
+        self.assertIn("mode=idle", out)
+        end, start = (int(x.split("=")[1]) for x in out.split()[1:3])
+        self.assertLessEqual(abs(end - start - 3600), 3)                          # NIGHT_END = start + max runtime
+        status = self.nq("status").stdout
+        self.assertIn("mode:    idle: outside the window", status)
+        self.assertIn("idle (nobody around); idle since", status)
+        self.assertIsNone(runner.poll(), "a runner with an idle check stays up")
+        self.stop(runner)
+
+    def test_a_busy_machine_preempts_the_job_which_runs_again_later_and_wait_reports_it(self) -> None:
+        self.idle_setup(settle=1, kill_after=2)
+        count = self.tmp / "count"
+        name = self.add("resumable", f"n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo $n > {count}\n"
+                                     'echo "run $n mode=$NIGHT_QUEUE_MODE"\n'
+                                     '[ "$n" -ge 2 ] && exit 0\n'
+                                     "trap 'echo checkpointed; exit 143' TERM\n"
+                                     "sleep 300 & wait\n", "--priority", "30")
+        waiter = self.start("wait", name)
+        runner = self.start("run")
+        self.wait_until(lambda: count.exists(), 15, "the job never started")
+        time.sleep(1.5)
+        self.set_machine("at the robot")
+        t0 = time.monotonic()
+        self.wait_for_log(f"preempted {name}", 10)
+        self.assertLess(time.monotonic() - t0, 1 + 2 + 2.5, "not preempted within one poll and a check")
+        self.assertIn("busy: someone is at the robot", self.log())
+        self.assertTrue((self.q / "queue" / f"{name}.sh").exists(), "it was not put back in the queue")
+        self.assertFalse((self.q / "running" / f"{name}.sh").exists())
+        self.assertIn("checkpointed", self.job_log(name))
+        self.assertIn(f"job={name}", text(self.checks))          # the check is told which job runs
+        time.sleep(2)
+        self.assertIsNone(waiter.poll(), "the waiter woke on a preemption")
+        self.assertEqual(self.log().count(f"start {name}"), 1)       # busy: it waits
+        status = self.nq("status").stdout
+        self.assertIn("busy (someone is at the robot); busy since", status)
+        self.assertIn(f"queued:  {name}", status)
+        self.set_machine("idle")
+        out, _ = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 0, out)
+        self.assertIn(f"{name} ended rc 0 (ok)", out)
+        self.assertIn("preempted 1 time(s) before this run, when the machine got busy:", out)
+        self.assertIn("(someone is at the robot)", out)
+        self.assertIn("run 2 mode=idle", out)
+        self.assertEqual(self.log().count(f"start {name}"), 2)
+        self.assertEqual(len(list((self.q / "logs").glob(f"{name}.*.log"))), 2)
+        self.stop(runner)
+
+    def test_preemption_stops_only_the_jobs_own_processes_with_the_shorter_grace(self) -> None:
+        self.idle_setup(settle=1, kill_after=60, preempt_grace=1)    # the window end's grace would be a minute
+        other = subprocess.Popen(["setsid", "sleep", "120"])     # someone else's process
+        self.procs.append(other)
+        child = self.tmp / "child.pid"
+        name = self.add("tree", f"( trap '' TERM; exec sleep 300 ) & echo $! > {child}\nsleep 300\n")
+        runner = self.start("run")
+        self.wait_until(lambda: child.exists() and text(child).strip(), 15, "the job never started")
+        self.set_machine("busy")
+        t0 = time.monotonic()
+        self.wait_for_log(f"preempted {name}", 10)
+        self.assertLess(time.monotonic() - t0, 1 + 2 + 1 + 2, "the KILL did not come after the preemption's grace")
+        self.assertFalse(alive(int(text(child))), "its child ignored TERM, and should be killed after the grace")
+        self.assertIsNone(other.poll(), "preemption hit a process that is not the job's")
+        self.assertIsNone(runner.poll(), "the runner itself stopped")
+        self.stop(runner)
+
+    def test_a_failing_hanging_or_missing_idle_check_counts_as_busy(self) -> None:
+        cases = [("crash", None, "the idle check died (signal 1)"),
+                 ("silent", None, "the idle check said busy (rc 3) without a reason"),
+                 ("hang", None, "the idle check took over 2s, so it counts as busy"),
+                 ("idle", "/nonexistent/idle-check", "the idle check could not run (rc 127)")]
+        for state, check, reason in cases:
+            with self.subTest(state=state, check=check):
+                shutil.rmtree(self.q, ignore_errors=True)
+                self.idle_setup(settle=1, state=state, check=check)
+                name = self.add("blocked", "echo should-not-run\n")
+                runner = self.start("run")
+                self.wait_for_log("idle check: busy", 10)
+                time.sleep(3.5)
+                self.assertNotIn(f"start {name}", self.log())
+                self.assertIn(reason, self.log())
+                self.assertIn(reason, self.nq("status").stdout)
+                self.stop(runner)
+
+    def test_a_night_only_job_never_starts_outside_the_window(self) -> None:
+        self.idle_setup(settle=1)
+        night = self.add("nightly", "echo should-not-run\n", "--priority", "10", "--night-only")
+        other = self.add("anytime", "echo ran\n", "--priority", "20")
+        self.assertIn("night-only", text(self.q / "queue" / f"{night}.sh"))
+        waiter = self.start("wait", night)
+        runner = self.start("run")
+        self.wait_for_log(f"end {other} rc 0", 15)
+        time.sleep(2)
+        self.assertNotIn(f"start {night}", self.log())
+        self.assertIn("nothing to run outside the window (1 night-only job(s) wait for it)", self.log())
+        self.assertIn(f"queued:  {night} (owner: tester; purpose: test nightly) [night-only]", self.nq("status").stdout)
+        self.assertIsNone(waiter.poll())
+        self.stop(runner)
+
+    def test_a_hold_also_holds_idle_starts(self) -> None:
+        self.idle_setup(settle=1)
+        start = dt.datetime.now() + dt.timedelta(hours=2)
+        self.hold(start + dt.timedelta(minutes=30))
+        name = self.add("held", "echo ran\n")
+        runner = self.start("run")
+        self.wait_for_log("held: no job starts before", 10)
+        time.sleep(3)
+        self.assertNotIn(f"start {name}", self.log())
+        self.nq("release", "--owner", "releaser")
+        self.assertIn("ended rc 0", self.nq("wait", name, timeout=30).stdout)
+        self.stop(runner)
+
+    def test_a_job_started_outside_the_window_stops_at_its_max_runtime(self) -> None:
+        self.idle_setup(settle=1, kill_after=1)
+        name = self.add("overrun", "sleep 300\n", "--max-runtime", "3s")
+        runner = self.start("run")
+        out = self.nq("wait", name, timeout=30).stdout
+        self.assertIn(f"{name} ended rc 124 (stopped at its max runtime", out)
+        self.assertIn(f"end {name} rc 124 at-max-runtime", self.log())
+        self.assertTrue(list((self.q / "done").glob(f"{name}.*.rc124-at-max-runtime.sh")))
+        self.stop(runner)
+        r = self.nq("add", str(self.job("x", "true\n")), "--owner", "t", "--purpose", "p", "--max-runtime", "2d",
+                    check=False)
+        self.assertEqual(r.returncode, 2)
+
+    def test_inside_the_window_an_idle_machine_starts_at_once(self) -> None:
+        self.idle_setup(open_for=20, settle=60)
+        end = int(self.nq("window").stdout.split()[1])
+        name = self.add("night", 'echo "mode=$NIGHT_QUEUE_MODE end=$NIGHT_END"\n', "--max-runtime", "1h")
+        runner = self.start("run")
+        self.wait_for_log(f"end {name} rc 0", 10)
+        self.assertIn(f"mode=window end={end}", self.job_log(name))   # the window's end, not start + max runtime
+        self.assertIn("mode:    window: jobs start while the idle check passes", self.nq("status").stdout)
+        self.stop(runner)
+
+    def test_inside_the_window_a_busy_check_holds_jobs_back_and_preempts_them(self) -> None:
+        self.idle_setup(open_for=60, settle=4, state="busy", kill_after=1)
+        count = self.tmp / "count"
+        name = self.add("night", f"n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo $n > {count}\n"
+                                 'echo "run $n mode=$NIGHT_QUEUE_MODE"\n[ "$n" -ge 2 ] && exit 0\nsleep 300\n')
+        runner = self.start("run")
+        self.wait_for_log("idle check: busy (someone is busy)", 10)
+        time.sleep(2)
+        self.assertNotIn(f"start {name}", self.log())
+        self.set_machine("idle")
+        self.wait_until(lambda: count.exists(), 15, "the job never started")
+        # the check said busy just now, so the settle applies inside the window too (in whole seconds, counted from the
+        # last busy answer: 2 s at least of the 4)
+        self.assertGreaterEqual(self.logged_at(f"start {name}") - self.logged_at("idle check: idle"), 1, self.log())
+        self.set_machine("busy")
+        self.wait_for_log(f"preempted {name}", 10)
+        self.set_machine("idle")
+        self.assertIn("ended rc 0", self.nq("wait", name, timeout=30).stdout)
+        self.assertIn("run 2 mode=window", self.job_log(name))
+        self.stop(runner)
+
+    def test_the_runner_stays_up_past_the_window_and_restarts_on_new_settings(self) -> None:
+        self.idle_setup(open_for=3, settle=1)
+        runner = self.start("run")
+        self.wait_for_log("window over; 0 night-only job(s) wait for the next window", 15)
+        self.assertIsNone(runner.poll(), "the runner left at the window's end")
+        with self.cfg.open("a") as f:
+            f.write("# changed\n")
+        self.wait_for_log("its command or settings changed; the runner restarts to load them", 10)
+        self.wait_until(lambda: self.log().count("runner up (night-queue") == 2, 10, "it did not come back")
+        name = self.add("after", 'echo "mode=$NIGHT_QUEUE_MODE"\n')
+        self.wait_for_log(f"end {name} rc 0", 15)
+        self.assertIn("mode=idle", self.job_log(name))
+        self.assertIsNone(runner.poll())
+        self.stop(runner)
+        self.assertIn("runner stopped by a signal", self.log())
+
+    def test_install_with_an_idle_check(self) -> None:
+        stub = self.tmp / "check"
+        stub.write_text("#!/bin/sh\necho all quiet\n")
+        stub.chmod(0o755)
+        now = dt.datetime.now()                                  # a window that isn't open, whenever this test runs
+        window = [(now + dt.timedelta(hours=h)).strftime("%H:%M") for h in (2, 3)]
+        r = self.nq("install", "--start", window[0], "--stop", window[1], "--dir", str(self.q), "--idle-check", str(stub),
+                    "--idle-settle", "20m", "--no-enable")
+        self.assertIn("idle check: idle now (all quiet)", r.stdout)
+        self.assertIn("idle check: " + str(stub) + ", settle 20m", r.stdout)
+        service = text(self.tmp / "units" / "night-queue.service")
+        timer = text(self.tmp / "units" / "night-queue.timer")
+        self.assertIn("TimeoutStartSec=infinity", service)
+        self.assertRegex(service, r"TimeoutStopSec=\d+s")   # longer than the grace its job gets, see below
+        self.assertIn("whenever the machine is idle", service)
+        self.assertIn("OnUnitInactiveSec=1min", timer)          # it comes back a minute after it stops
+        self.assertIn("OnStartupSec=2min", timer)
+        got = subprocess.run(["bash", "-c", '. "$1"; echo "$NQ_IDLE_CHECK|$NQ_IDLE_SETTLE_S|$NQ_IDLE_POLL_S|'
+                              '$NQ_IDLE_TIMEOUT_S|$NQ_MAX_RUNTIME_S"', "_", str(self.cfg)],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(got, f"{stub}|1200|30|20|14400")
+        r = self.nq("install", "--idle-check", "/nonexistent/check", "--no-enable", check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("could not run", r.stderr)
+        self.assertIn(str(stub), text(self.cfg))             # a refused install changes nothing
+        self.assertEqual(self.nq("install", "--idle-settle", "soon", "--no-enable", check=False).returncode, 2)
+        self.nq("install", "--idle-check", "", "--no-enable")      # '' removes it: the window-only units again
+        self.assertNotIn("OnUnitInactiveSec", text(self.tmp / "units" / "night-queue.timer"))
+        self.assertRegex(text(self.tmp / "units" / "night-queue.service"), r"TimeoutStartSec=\d+s")
+        self.assertIn("mode:    off", self.nq("status").stdout)
+
+    # -- review round 1 ----------------------------------------------------------------------------------------------
+    def detached_job(self, name: str, *extra: str, tail: str = "sleep 300\n") -> tuple[str, Path]:
+        """A job that starts a child in a new session (as start_new_session=True does), then runs `tail`."""
+        child = self.tmp / f"{name}.child"
+        job = self.add(name, f"setsid sleep 600 & echo $! > {child}\n{tail}", *extra)
+        return job, child
+
+    def cap_memory(self) -> None:
+        with self.cfg.open("a") as f:
+            f.write("NQ_MEMORY_MAX=1G\n")                     # each job's scope gets it
+
+    def child_pid(self, child: Path) -> int:
+        self.wait_until(lambda: child.exists() and text(child).strip(), 15, "the job never started its child")
+        pid = int(text(child))
+
+        def detached() -> bool:
+            try:
+                return os.getsid(pid) == pid
+            except ProcessLookupError:
+                return True                                       # it has already ended
+
+        # the job writes the pid before setsid has run, and until then the child is still in the job's process group
+        self.wait_until(detached, 15, "the job's child never got a session of its own")
+        # if a test fails with it still alive, stop it: only this pid, and only while it is still that sleep
+        self.addCleanup(lambda: alive(pid) and "sleep 600" in Path(f"/proc/{pid}/cmdline").read_bytes()
+                        .replace(b"\0", b" ").decode() and os.kill(pid, signal.SIGKILL))
+        return pid
+
+    def test_a_preempted_jobs_detached_children_are_stopped_before_it_reruns(self) -> None:
+        if not scopes_usable():
+            self.skipTest("needs a systemd user manager (systemd-run --user --scope)")
+        self.idle_setup(settle=1, kill_after=60, extra="NQ_MEMORY_MAX=1G\n")
+        count = self.tmp / "count"
+        name, child = self.detached_job("detach", tail=f"echo run >> {count}\nsleep 300\n")
+        runner = self.start("run")
+        first = self.child_pid(child)
+        self.wait_for_log("start", 5)
+        unit = text(self.q / "running" / f"{name}.pid").split()[3]
+        cgroup = text(self.q / "running" / f"{name}.cg").strip()
+        self.assertRegex(unit, rf"^night-queue-job-\d+-{name}-\d+\.scope$")   # its own transient scope
+        self.assertTrue(cgroup.endswith("/" + unit), cgroup)
+        self.assertEqual(text(Path(f"/proc/{first}/cgroup")).strip(), f"0::{cgroup}")
+        time.sleep(1.5)
+        self.assertIn(f"cg={cgroup}\n", text(self.checks))   # the check is told exactly where the job runs
+        self.set_machine("busy")
+        self.wait_for_log(f"preempted {name}", 10)
+        self.assertFalse(alive(first), "the job's setsid child outlived its preemption")
+        child.unlink()
+        self.set_machine("idle")
+        second = self.child_pid(child)
+        self.assertNotEqual(first, second)
+        self.assertEqual(text(count).count("run"), 2)
+        self.stop(runner)
+        self.assertFalse(alive(second), "a runner stopped by a signal left the job's setsid child")
+
+    def test_nothing_a_job_detached_outlives_its_end_its_deadline_or_a_cancel(self) -> None:
+        if not scopes_usable():
+            self.skipTest("needs a systemd user manager (systemd-run --user --scope)")
+        self.open_for(30, kill_after=1)
+        self.cap_memory()
+        done, c1 = self.detached_job("done", "--priority", "10", tail="exit 0\n")
+        cancelled, c2 = self.detached_job("cancelled", "--priority", "20")
+        runner = self.start("run")
+        k1 = self.child_pid(c1)
+        self.wait_for_log(f"end {done} rc 0", 10)
+        self.assertIn(f"stopped what {done} left running in the background", self.log())
+        self.assertFalse(alive(k1), "a finished job's setsid child outlived it")
+        k2 = self.child_pid(c2)
+        self.assertIn(f"stopped {cancelled}", self.nq("cancel", cancelled).stdout)
+        self.wait_for_log(f"end {cancelled}", 10)
+        self.assertFalse(alive(k2), "a cancelled job's setsid child outlived it")
+        self.stop(runner)
+        self.open_for(4, kill_after=1)
+        self.cap_memory()
+        late, c3 = self.detached_job("late")
+        self.run_window()
+        self.assertIn(f"end {late} rc 124 at-window-end", self.log())
+        self.assertFalse(alive(int(text(c3))), "the window's end left a job's setsid child")
+
+    def unmarked(self) -> Path:
+        """The script with its jobs' marks taken out."""
+        nq = self.tmp / "unmarked"
+        code = text(NQ)
+        self.assertEqual(code.count("\nnew_mark() {\n"), 1)
+        nq.write_text(code.replace("\nnew_mark() {\n", "\nnew_mark() {\n  return 1\n"))
+        nq.chmod(0o755)
+        return nq
+
+    def stopped_wherever_it_runs(self, elsewhere: str, extra: str) -> None:
+        """A job moves its work to where the runner didn't put it, with the command `elsewhere`: one starts it in the
+        background, the other becomes it (exec), so that only the job's timeout is left where the runner put the job.
+        A preemption, a cancel and the window's end must stop that work. The control: without the mark a preemption
+        doesn't (it can't see the work, and once even takes the job for ended)."""
+        global NQ
+        shipped, unmarked = NQ, self.unmarked()
+        # The work, which has a child in a session of its own: the job's timeout passes a TERM on to its own child and
+        # its group, and would reach an exec'd job that way. (In a file, since systemd-run may expand a $ in arguments.)
+        sleeper = self.tmp / "sleeper"
+        sleeper.write_text('setsid sleep 600 &\necho $! > "$1"\nwait\n')
+        for n, (kind, how) in enumerate((k, h) for k in ("background", "exec")
+                                        for h in ("preemption", "cancel", "window end", "preemption, without the mark")):
+            with self.subTest(work=kind, stopped_by=how):
+                self.q = self.tmp / f"q{n}"
+                child = self.tmp / f"child{n}"
+                work = f"{elsewhere} bash {sleeper} {child}"
+                if how == "window end":
+                    self.open_for(8, kill_after=1)
+                    with self.cfg.open("a") as f:
+                        f.write(extra)
+                else:
+                    self.idle_setup(settle=1, extra=extra)
+                name = self.add("job", f"{work} &\nsleep 300\n" if kind == "background" else f"exec {work}\n")
+                if "without" in how:
+                    NQ = unmarked
+                runner = None
+                try:
+                    if how == "window end":
+                        self.run_window()
+                        self.assertIn(f"end {name} rc 124 at-window-end", self.log())
+                        pid = self.child_pid(child)
+                    else:
+                        runner = self.start("run")
+                        pid = self.child_pid(child)
+                        self.assertTrue(alive(pid))
+                        if how == "cancel":
+                            self.nq("cancel", name)
+                            self.wait_for_log(f"end {name} rc", 10)
+                        else:
+                            self.set_machine("busy")
+                            if how == "preemption":
+                                self.wait_for_log(f"preempted {name}", 10)
+                            else:
+                                time.sleep(5)                     # the check, the grace and the KILL: 3 s at most
+                    self.assertEqual(alive(pid), "without" in how, self.log())
+                finally:
+                    NQ = shipped
+                    if runner:
+                        self.stop(runner)
+
+    def test_work_in_another_session_is_stopped_without_scopes_too(self) -> None:
+        self.stopped_wherever_it_runs("setsid", "NQ_JOB_SCOPE=off\n")
+
+    def test_work_in_a_scope_the_job_made_itself_is_stopped(self) -> None:
+        if not scopes_usable():
+            self.skipTest("needs a systemd user manager (systemd-run --user --scope)")
+        self.stopped_wherever_it_runs("systemd-run --user --scope --quiet --collect -p MemoryMax=1G", "NQ_MEMORY_MAX=1G\n")
+
+    def test_a_lost_jobs_detached_work_is_stopped_by_the_next_runner(self) -> None:
+        """The runner and the job's own timeout process are killed: only the mark on record leads to what is left."""
+        self.idle_setup(settle=1, extra="NQ_JOB_SCOPE=off\n")
+        name, child = self.detached_job("lost")
+        runner = self.start("run")
+        pid = self.child_pid(child)
+        record = text(self.q / "running" / f"{name}.pid").split()
+        self.assertRegex(record[4], rf"^\d+\.{name}\.\d{{14}}\.[0-9a-f]{{16}}$")
+        runner.kill()
+        runner.wait()
+        os.killpg(int(record[0]), signal.SIGKILL)                 # the group the runner made for the job, this test's own
+        self.wait_until(lambda: not alive(int(record[0])), 5)
+        self.assertTrue(alive(pid))
+        self.assertIn(f"running: {name}", self.nq("status").stdout)   # status leaves it to the next runner
+        runner = self.start("run")
+        self.wait_for_log(f"end {name} rc lost", 10)
+        self.assertIn(f"stopping {name}: still running, but its runner died", self.log())
+        self.assertFalse(alive(pid))
+        self.stop(runner)
+
+    def test_the_check_gets_the_mark_under_another_name(self) -> None:
+        self.idle_setup(settle=1)
+        name = self.add("marked", "echo \"mark=$NIGHT_QUEUE_JOB_MARK\"\nsleep 300\n")
+        runner = self.start("run")
+        self.wait_until(lambda: "mark=" in self.job_log(name), 15, "the job never started")
+        mark = self.job_log(name).split("mark=")[1].split()[0]
+        self.assertEqual(text(self.q / "running" / f"{name}.pid").split()[4], mark)
+        self.wait_until(lambda: f"mark={mark} own= job={name} " in text(self.checks), 5, "the check did not get the mark")
+        self.assertIn(" mark= own= job= ", text(self.checks))     # and no mark while no job runs
+        self.stop(runner)
+
+    def test_services_that_got_the_jobs_environment_from_the_manager_are_left_alone(self) -> None:
+        """A job that hands its environment to the service manager (systemctl --user import-environment) marks every
+        service started after that. The manager is a stand-in here, and so is the service."""
+        fake, manager = self.tmp / "fakebin", self.tmp / "manager.env"
+        fake.mkdir()
+        (fake / "systemctl").write_text(f'#!/bin/bash\n[ "$*" = "--user show-environment" ] && cat {manager} 2>/dev/null\n')
+        (fake / "systemctl").chmod(0o755)
+        self.env["PATH"] = f"{fake}:{self.env['PATH']}"
+        self.idle_setup(settle=1, extra="NQ_JOB_SCOPE=off\n")
+        mine = self.tmp / "child.pid"
+        name = self.add("desktop", f"env | grep ^NIGHT_QUEUE_JOB_MARK > {manager}\nsleep 300 & echo $! > {mine}\nsleep 300\n")
+        runner = self.start("run")
+        self.wait_until(lambda: mine.exists() and text(mine).strip(), 15, "the job never started")
+        var, value = text(manager).strip().split("=")
+        service = subprocess.Popen(["sleep", "60"], env={**self.env, var: value}, start_new_session=True)
+        self.procs.append(service)
+        self.set_machine("busy")
+        self.wait_for_log(f"preempted {name}", 10)
+        self.assertFalse(alive(int(text(mine))))
+        self.assertIsNone(service.poll(), "a service the job did not start was stopped")
+        self.assertIn(f"the service manager has the environment of {name}", self.log())
+        self.stop(runner)
+
+    def silent_manager(self) -> Path:
+        """Put a stand-in for systemctl on the PATH, which doesn't answer while the returned file exists."""
+        silent, fake = self.tmp / "silent", self.tmp / "fakebin"
+        fake.mkdir()
+        (fake / "systemctl").write_text(f"#!/bin/bash\n[ ! -e {silent} ] || exec sleep 20\nexit 0\n")
+        (fake / "systemctl").chmod(0o755)
+        self.env["PATH"] = f"{fake}:{self.env['PATH']}"
+        return silent
+
+    def stopped_once_the_manager_answers(self, elsewhere: str, extra: str) -> None:
+        """The service manager stops answering (a loaded machine) while a job has work outside its scope. That work is
+        still the job's for the idle check. A preemption stops at once what ran before the silence. What started since
+        could as well be a service that got the mark from the manager: it is left until the manager answers, and
+        nothing starts beside it."""
+        silent = self.silent_manager()
+        old, new, go, seen = (self.tmp / x for x in ("old", "new", "go", "seen"))
+        seen.touch()
+        sleeper, chk = self.tmp / "sleeper", self.tmp / "by-mark"
+        sleeper.write_text('setsid sleep 600 &\necho $! > "$1"\nwait\n')
+        # as a real check: the job's work is its own by the mark only, and anything else of it is someone's load
+        chk.write_text(f'#!/bin/bash\nfor f in {old} {new}; do\n'
+                       '  p=$(cat $f 2>/dev/null); [ -n "$p" ] && [ -e "/proc/$p" ] || continue\n'
+                       '  if [ -z "$NIGHT_QUEUE_RUNNING_MARK" ] \\\n'
+                       '      || ! grep -qzxF "NIGHT_QUEUE_JOB_MARK=$NIGHT_QUEUE_RUNNING_MARK" "/proc/$p/environ"; then\n'
+                       '    echo "own work outside the job"; exit 1\n  fi\n'
+                       f'  echo "${{f##*/}}" >> {seen}\ndone\n'
+                       f's=$(cat {self.tmp}/machine); echo "someone is $s"; [ "$s" = idle ]\n')
+        chk.chmod(0o755)
+        self.idle_setup(settle=1, check=str(chk), extra=extra)
+        name = self.add("twin", f"[ ! -e {go} ] || exec sleep 300\n{elsewhere} bash {sleeper} {old} &\n"
+                                f"while [ ! -e {go} ]; do sleep 0.1; done\n{elsewhere} bash {sleeper} {new} &\nsleep 300\n")
+        runner = self.start("run")
+        before = self.child_pid(old)
+        self.wait_until(lambda: text(seen).count("old") >= 2, 15, "the check did not run twice")
+        silent.touch()
+        time.sleep(4)                                             # longer than the runner waits for an answer
+        go.touch()
+        after = self.child_pid(new)
+        self.wait_until(lambda: text(seen).count("new") >= 2, 25, "the check did not see the job's work as its own")
+        self.assertNotIn("preempted", self.log())
+        self.set_machine("busy")
+        self.wait_for_log(f"preempted {name}", 25)
+        self.assertFalse(alive(before), self.log())
+        self.assertTrue(alive(after), self.log())
+        self.assertIn(f"{name} is stopped, except for what may be someone else's: process(es) ", self.log())
+        self.set_machine("idle")
+        time.sleep(5)
+        self.assertEqual(self.log().count(f"start {name} "), 1, "a job was started beside what is left of the last one")
+        self.assertRegex(self.nq("status").stdout, f"(?m)^left:    {name}: ")
+        silent.unlink()
+        self.wait_until(lambda: self.log().count(f"start {name} ") == 2, 25, "the job did not run again")
+        self.assertFalse(alive(after))
+        self.assertIn(f"stopped what {name} had left running", self.log())
+        self.assertNotIn("left:  ", self.nq("status").stdout.split("--- runner.log")[0])
+        self.stop(runner)
+
+    def test_a_silent_service_manager_neither_hides_the_jobs_work_nor_orphans_it(self) -> None:
+        self.stopped_once_the_manager_answers("setsid", "NQ_JOB_SCOPE=off\n")
+
+    def test_a_silent_service_manager_does_not_orphan_work_in_a_scope_the_job_made(self) -> None:
+        if not scopes_usable():
+            self.skipTest("needs a systemd user manager (systemd-run --user --scope)")
+        self.stopped_once_the_manager_answers("systemd-run --user --scope --quiet --collect -p MemoryMax=1G",
+                                              "NQ_MEMORY_MAX=1G\n")
+
+    def test_a_job_whose_main_process_may_not_be_signalled_yet_is_looked_at_again(self) -> None:
+        """The manager is silent from the job's start, and the process the job's timeout waits for left the job's scope.
+        A stop skips it, so waiting for the job to end would last until its deadline."""
+        silent = self.silent_manager()
+        cases = [("", "NQ_JOB_SCOPE=off\n")]
+        if scopes_usable():
+            cases.append(("systemd-run --user --scope --quiet --collect -p MemoryMax=1G ", "NQ_MEMORY_MAX=1G\n"))
+        for n, (elsewhere, extra) in enumerate(cases):
+            with self.subTest(elsewhere=elsewhere):
+                silent.touch()
+                self.q, main = self.tmp / f"q{n}", self.tmp / f"main{n}"
+                self.idle_setup(settle=1, extra=extra)
+                name = self.add("moved", f"echo $$ > {main}\nexec {elsewhere}setsid sleep 600\n")
+                runner = self.start("run")
+                pid = self.child_pid(main)
+                self.set_machine("busy")
+                self.wait_for_log("doesn't answer whether it has the mark", 25)
+
+                def checks() -> int:
+                    return text(self.checks).count(f"job={name} ")
+
+                first = checks()
+                self.wait_until(lambda: checks() >= first + 1, 25, "the runner stopped looking")
+                before = self.log()
+                t0 = time.monotonic()
+                self.wait_until(lambda: checks() >= first + 3, 40, "the runner stopped looking")
+                self.assertGreater(time.monotonic() - t0, 2)      # it waits between two looks
+                self.assertEqual(self.log(), before)              # and says nothing new
+                self.assertTrue(alive(pid))
+                silent.unlink()
+                self.wait_for_log(f"preempted {name}", 25)
+                self.assertFalse(alive(pid))
+                self.stop(runner)
+
+    def test_a_preempted_job_goes_back_however_slowly_its_timeout_process_exits(self) -> None:
+        # what may not be signalled yet is left over, and the job's own timeout process takes a second to exit
+        silent = self.silent_manager()
+        silent.touch()
+        slow = self.tmp / "fakebin" / "timeout"
+        slow.write_text("#!/usr/bin/env python3\nimport os, subprocess, sys, time\na = sys.argv[1:]\n"
+                        f"if '/running/' not in a[-1]:\n    os.execv({shutil.which('timeout')!r}, ['timeout', *a])\n"
+                        "os.setpgid(0, 0)\nrc = subprocess.call(a[3:])\ntime.sleep(1)\nsys.exit(rc if rc >= 0 else 128 - rc)\n")
+        slow.chmod(0o755)
+        self.idle_setup(settle=1, extra="NQ_JOB_SCOPE=off\n")
+        name, child = self.detached_job("slow")
+        runner = self.start("run")
+        pid = self.child_pid(child)
+        self.set_machine("busy")
+        self.wait_until(lambda: f"preempted {name}" in self.log() or f"end {name}" in self.log(), 30, "it was not stopped")
+        self.assertIn(f"preempted {name}", self.log())
+        self.assertTrue((self.q / "queue" / f"{name}.sh").exists())
+        self.assertTrue(alive(pid))                               # (left for later)
+        silent.unlink()
+        self.wait_for_log(f"stopped what {name} had left running", 20)
+        self.stop(runner)
+
+    def test_a_silent_manager_at_the_deadline_is_logged_once(self) -> None:
+        self.silent_manager().touch()
+        self.idle_setup(settle=1, kill_after=25, extra="NQ_JOB_SCOPE=off\n")
+        main = self.tmp / "main"
+        name = self.add("late", f"trap '' TERM\necho $$ > {main}\nexec setsid sleep 600\n", "--max-runtime", "8")
+        runner = self.start("run")
+        self.child_pid(main)
+        time.sleep(4)
+        self.set_machine("busy")
+        self.wait_for_log(f"end {name} rc 137 at-max-runtime", 60)
+        self.assertEqual(self.log().count(f"{name} is already stopping at its deadline"), 1, self.log())
+        self.stop(runner)
+
+    def test_a_runner_does_not_end_the_night_before_a_silent_manager_answers(self) -> None:
+        silent = self.silent_manager()
+        silent.touch()
+        self.open_for(6, kill_after=1)
+        with self.cfg.open("a") as f:
+            f.write("NQ_JOB_SCOPE=off\nNQ_IDLE_POLL_S=1\n")
+        name, child = self.detached_job("night")
+        runner = self.start("run")
+        pid = self.child_pid(child)
+        self.wait_for_log(f"end {name} rc 124 at-window-end", 25)
+        time.sleep(3)
+        self.assertTrue(alive(pid))
+        self.assertIsNone(runner.poll(), "the runner left without stopping it")
+        silent.unlink()
+        runner.wait(timeout=25)
+        self.assertFalse(alive(pid))
+        self.assertIn(f"stopped what {name} had left running", self.log())
+        self.assertIn("window over; 0 job(s) wait", self.log())
+
+    def test_a_silent_manager_does_not_hold_up_a_runner_that_is_stopped(self) -> None:
+        # systemd kills a service that takes too long to stop, and then nothing finishes the job
+        silent = self.silent_manager()
+        silent.touch()
+        self.idle_setup(settle=1, extra="NQ_JOB_SCOPE=off\n")
+        name, child = self.detached_job("served")
+        runner = self.start("run")
+        pid = self.child_pid(child)
+        t0 = time.monotonic()
+        runner.send_signal(signal.SIGTERM)
+        runner.wait(timeout=90)
+        self.assertLess(time.monotonic() - t0, 17)                # 4 questions at most, 3 s each, and 1 s of grace
+        self.assertIn(f"end {name} rc lost", self.log())
+        self.assertTrue(alive(pid))
+        # the next runner finishes it, and starts nothing before that, though this check sees nobody
+        other = self.add("other", "true\n")
+        runner = self.start("run")
+        time.sleep(14)
+        self.assertTrue(alive(pid))
+        self.assertNotIn(f"start {other} ", self.log())
+        silent.unlink()
+        self.wait_for_log(f"end {other} rc 0", 20)
+        self.assertFalse(alive(pid))
+        self.assertLess(self.log().index(f"stopped what {name} had left running"), self.log().index(f"start {other} "))
+        self.stop(runner)
+
+    def test_a_grace_is_real_time_however_many_processes_a_job_has(self) -> None:
+        self.idle_setup(settle=1, kill_after=60, preempt_grace=8)
+        ready = self.tmp / "ready"
+        name = self.add("many", f"trap '' TERM\nfor i in $(seq 400); do sleep 600 & done\ntouch {ready}\n"
+                                "while :; do sleep 1; done\n")
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        self.set_machine("busy")
+        t0 = time.monotonic()
+        self.wait_for_log(f"preempted {name}", 60)
+        took = time.monotonic() - t0                              # the check within 1 s, 8 s of grace, and the KILL: 10 s
+        self.assertGreaterEqual(took, 7.5)                        # (counted in looks at 400 processes, it was 18 s)
+        self.assertLess(took, 14)
+        self.stop(runner)
+
+    def test_a_job_that_keeps_being_preempted_lets_the_others_go_first(self) -> None:
+        # the check takes this job's own load for someone else's, as it may: it can never run through
+        chk = self.tmp / "unfair"
+        chk.write_text('#!/bin/bash\n[ "$NIGHT_QUEUE_JOB" != 10_unfair ] || { echo "busy: its own load"; exit 1; }\n'
+                       'echo idle\n')
+        chk.chmod(0o755)
+        self.idle_setup(open_for=600, settle=1, check=str(chk))
+        unfair = self.add("unfair", "sleep 300\n", "--priority", "10")
+        other = self.add("other", "echo other-ran\n", "--priority", "90")
+        waiter = self.start("wait", unfair)
+        time.sleep(1)
+        runner = self.start("run")
+        self.wait_for_log(f"end {other} rc 0", 40)
+        before = self.log().split(f"start {other} ")[0]
+        self.assertEqual(before.count(f"preempted {unfair} "), 3)
+        out, _ = waiter.communicate(timeout=15)                   # woken once, at the third
+        self.assertEqual(waiter.returncode, 5, out)
+        self.assertRegex(out, rf"{unfair} has not ended: it was stopped 3 times .*: \d\d:\d\d \(busy: its own load\);")
+        self.assertIn(f"night-queue wait {unfair}", out)
+        self.stop(runner)
+        self.nq("cancel", unfair, check=False)                    # (unless the stop found it running again)
+        # the count starts over when it is queued again
+        self.assertEqual(self.add("unfair", "sleep 300\n", "--priority", "10"), unfair)
+        self.assertNotIn("preempted", self.nq("status").stdout.split("--- runner.log")[0])
+
+    def test_preemptions_before_the_window_opened_do_not_cost_a_job_its_place(self) -> None:
+        def preempted_by_day() -> tuple[str, str]:
+            hog, fine = self.add("hog", "true\n", "--priority", "10"), self.add("fine", "true\n", "--priority", "50")
+            with (self.q / "runner.log").open("a") as f:
+                for at in ("10:00", "12:00", "14:00"):
+                    f.write(f"2026-01-01T{at}:00+00:00 preempted {hog} after 0h01m; back in the queue; busy: people\n")
+            queued = [ln for ln in self.nq("status").stdout.splitlines() if ln.startswith("queued:")]
+            self.assertIn(fine, queued[0])
+            self.assertIn("jobs preempted less go first", queued[1])
+            return hog, fine
+
+        def order(runner: subprocess.Popen, *names: str) -> list[str]:
+            for n in names:
+                self.wait_for_log(f"end {n} rc 0", 25)
+            self.stop(runner)
+            return sorted(names, key=lambda n: self.log().index(f" start {n} "))
+
+        # the window opens while the runner is up: the day's preemptions are forgotten (settle: nothing starts before it)
+        self.idle_setup(settle=60)
+        now = dt.datetime.now()
+        cfg = re.sub(r"NQ_START=.*", f"NQ_START={hms(now + dt.timedelta(seconds=8))}", text(self.cfg))
+        self.cfg.write_text(re.sub(r"NQ_STOP=.*", f"NQ_STOP={hms(now + dt.timedelta(seconds=600))}", cfg))
+        hog, fine = preempted_by_day()
+        runner = self.start("run")
+        self.assertEqual(order(runner, hog, fine), [hog, fine])
+        self.assertIn("outside the window", self.log())
+        self.assertIn("window open; jobs stop at", self.log())
+        # a runner that starts again in the same window doesn't open it again: preemptions in it still count
+        self.q = self.tmp / "q2"
+        self.idle_setup(settle=1, open_for=600)
+        runner = self.start("run")
+        self.wait_for_log("jobs stop at", 10)
+        self.stop(runner)
+        hog, fine = preempted_by_day()
+        self.assertEqual(order(self.start("run"), hog, fine), [fine, hog])
+
+    def test_status_shows_the_preemptions_and_the_order_and_wait_counts_on_from_them(self) -> None:
+        self.idle_setup(settle=1)
+        hog, fine = self.add("hog", "true\n", "--priority", "10"), self.add("fine", "true\n", "--priority", "50")
+
+        def preempted(name: str, at: str) -> None:
+            with (self.q / "runner.log").open("a") as f:
+                f.write(f"2026-01-01T{at}:00+00:00 preempted {name} after 0h01m; back in the queue; busy: GPU at {at}\n")
+
+        preempted(hog, "01:00")
+        preempted(hog, "02:00")
+        queued = [ln for ln in self.nq("status").stdout.splitlines() if ln.startswith("queued:")]
+        self.assertIn(hog, queued[0])                             # twice is not enough to lose its place
+        self.assertTrue(queued[0].endswith("[preempted 2 time(s), last at 02:00 (GPU at 02:00)]"), queued[0])
+        waiter = self.start("wait", hog)
+        time.sleep(2)
+        self.assertIsNone(waiter.poll())
+        preempted(hog, "03:00")
+        out, _ = waiter.communicate(timeout=10)
+        self.assertEqual(waiter.returncode, 5, out)
+        self.assertIn("stopped 3 times", out)
+        self.assertIn("it is still queued, behind the jobs that were preempted less", out)
+        queued = [ln for ln in self.nq("status").stdout.splitlines() if ln.startswith("queued:")]
+        self.assertIn(fine, queued[0])
+        self.assertTrue(queued[1].endswith("last at 03:00 (GPU at 03:00); jobs preempted less go first]"), queued[1])
+        waiter = self.start("wait", hog)                          # waiting again is for three more, not over at once
+        time.sleep(2)
+        preempted(hog, "04:00")
+        time.sleep(2)
+        self.assertIsNone(waiter.poll())
+        self.nq("cancel", hog)
+        waiter.wait(timeout=10)
+
+    def test_a_check_that_outlasts_the_job_is_run_again(self) -> None:
+        # it starts while the job runs, and says busy because the job is gone by its end
+        chk, calls = self.tmp / "slow", self.tmp / "calls"
+        chk.write_text(f'#!/bin/bash\necho "job=$NIGHT_QUEUE_JOB" >> {calls}\n'
+                       '[ -n "$NIGHT_QUEUE_JOB" ] || { echo idle; exit 0; }\nsleep 1.5\n'
+                       'kill -0 "$NIGHT_QUEUE_JOB_PGID" 2>/dev/null || { echo "could not tell"; exit 1; }\necho idle\n')
+        chk.chmod(0o755)
+        self.idle_setup(open_for=600, settle=30, check=str(chk), extra="NQ_IDLE_TIMEOUT_S=5\n")
+        first = self.add("a", "sleep 2\n", "--priority", "10")
+        second = self.add("b", "true\n", "--priority", "20")
+        runner = self.start("run")
+        self.wait_for_log(f"end {second} rc 0", 15)               # busy would have made it wait out the settle
+        self.assertIn(f"end {first} rc 0", self.log())
+        self.assertNotIn("could not tell", self.log())
+        seen = text(calls).split()
+        self.assertIn(f"job={first}", seen)
+        self.assertEqual(seen[seen.index(f"job={first}") + 1], "job=")
+        self.stop(runner)
+
+    def test_settings_changed_while_the_runner_starts_are_loaded(self) -> None:
+        self.idle_setup(settle=1, kill_after=4)
+        name = self.add("stubborn", "trap '' TERM\nwhile :; do sleep 0.2; done\n")
+        runner = self.start("run")
+        self.wait_until((self.q / "running" / f"{name}.sh").exists, 15)
+        time.sleep(1)
+        runner.kill()
+        runner.wait()
+        runner = self.start("run")                                # it first stops what the killed one left
+        self.wait_for_log("still running, but its runner died", 10)
+        with self.cfg.open("a") as f:
+            f.write("NQ_POLICY='new settings'\n")
+        self.wait_for_log("its command or settings changed; the runner restarts to load them", 20)
+        self.stop(runner)
+
+    def test_a_job_cancelled_while_it_is_being_preempted_is_not_put_back(self) -> None:
+        self.idle_setup(settle=1, kill_after=4, preempt_grace=4)
+        name = self.add("stubborn", "trap 'echo got-TERM' TERM\necho up\nwhile :; do sleep 0.2; done\n")
+        runner = self.start("run")
+        self.wait_until(lambda: "up" in self.job_log(name), 15)
+        self.set_machine("busy")
+        self.wait_until(lambda: "got-TERM" in self.job_log(name), 10)
+        self.nq("cancel", name)
+        self.wait_for_log(f"end {name} rc", 10)
+        self.assertRegex(self.log(), rf"end {name} rc \d+ cancelled")
+        self.assertNotIn(f"preempted {name}", self.log())
+        self.assertFalse((self.q / "queue" / f"{name}.sh").exists())
+        self.stop(runner)
+
+    def test_a_lost_job_that_asks_for_the_status_is_not_marked_lost(self) -> None:
+        self.idle_setup(settle=1, extra="NQ_JOB_SCOPE=off\n")
+        go, asked = self.tmp / "go", self.tmp / "asked"
+        name = self.add("asks", f"until [ -e {go} ]; do sleep 0.1; done\n{NQ} status > {asked}.tmp\n"
+                                f"mv {asked}.tmp {asked}\nsleep 300\n")
+        runner = self.start("run")
+        self.wait_until((self.q / "running" / f"{name}.sh").exists, 15)
+        time.sleep(1)
+        runner.kill()
+        runner.wait()
+        go.touch()
+        self.wait_until(asked.exists, 10)
+        self.assertIn(f"running: {name}", text(asked))
+        self.assertNotIn("rc lost", self.log())
+        runner = self.start("run")                                # the next runner stops it
+        self.wait_for_log(f"end {name} rc lost", 10)
+        self.stop(runner)
+
+    def test_without_scopes_only_the_jobs_process_group_is_stopped(self) -> None:
+        """Without a scope the job shares the runner's cgroup with whatever else runs there. The runner and a bystander
+        get a throwaway scope of their own where there are scopes, so a stop by cgroup could only reach those two."""
+        self.idle_setup(settle=1, extra="NQ_JOB_SCOPE=off\n")
+        child, bystander = self.tmp / "child.pid", self.tmp / "bystander.pid"
+        name = self.add("plain", f"sleep 300 & echo $! > {child}\nsleep 300\n")
+        cmd = ["bash", "-c", f'sleep 60 & echo $! > {bystander}; exec "$0" run', str(NQ)]
+        if scopes_usable():
+            cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=1G",
+                   f"--unit=nq-unittest-{os.getpid()}-{time.time_ns()}", "--", *cmd]
+        runner = subprocess.Popen(cmd, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(runner)
+        self.wait_until(lambda: child.exists() and text(child).strip(), 15, "the job never started")
+        self.assertEqual(text(self.q / "running" / f"{name}.pid").split()[3], "-")
+        self.set_machine("busy")
+        self.wait_for_log(f"preempted {name}", 10)
+        self.assertFalse(alive(int(text(child))))
+        self.assertTrue(alive(int(text(bystander))), "the stop reached a process that is not the job's")
+        self.assertIsNone(runner.poll(), "the stop reached the runner")
+        self.assertNotIn("no systemd user manager", self.log())   # off by choice: nothing to warn about
+        # that cgroup is not the job's alone, so the check is not told to leave it out
+        self.assertRegex(text(self.checks), rf"job={name} pgid=\d+ cg=\n")
+        self.stop(runner)
+        pid = int(text(bystander))                               # only this pid, and only while it is still that sleep
+        if alive(pid) and text(Path(f"/proc/{pid}/cmdline")).startswith("sleep\x0060"):
+            os.kill(pid, signal.SIGKILL)
+
+    def test_a_preemption_needs_no_write_to_the_queue_directory(self) -> None:
+        self.idle_setup(settle=1)
+        name = self.add("unwritable", "sleep 300\n")
+        runner = self.start("run")
+        self.wait_for_log(f"start {name}", 10)
+        # where a watcher once left its note: a full disk made that write fail, and the watcher die. A directory there
+        # makes the write fail too.
+        (self.q / "running" / f"{name}.preempt").mkdir()
+        time.sleep(1.5)
+        self.set_machine("busy")
+        t0 = time.monotonic()
+        self.wait_for_log(f"preempted {name}", 10)
+        self.assertLess(time.monotonic() - t0, 6)
+        self.assertTrue((self.q / "queue" / f"{name}.sh").exists())
+        self.stop(runner)
+
+    def test_a_job_that_finishes_as_the_machine_turns_busy_is_not_run_again(self) -> None:
+        # The check, called while the job runs, lets the job finish (exit 0) and says busy: a job that finished by
+        # itself must be recorded as ended, never put back to run twice. First it finishes while the check still runs;
+        # then the moment of its exit sweeps across the runner's stop.
+        trials = [(0.05, 0.0)] + [(0.0, ms / 1000) for ms in range(4, 41, 4)]
+        for i, (check_sleep, delay) in enumerate(trials):
+            with self.subTest(check_sleep=check_sleep, delay=delay):
+                shutil.rmtree(self.q, ignore_errors=True)
+                d = self.tmp / f"race{i}"
+                d.mkdir()
+                chk = d / "check"
+                chk.write_text("#!/bin/bash\n"
+                               'if [ -z "$NIGHT_QUEUE_JOB" ]; then echo idle; exit 0; fi\n'
+                               f'touch {d}/go; sleep {check_sleep}; echo "busy now"; exit 1\n')
+                chk.chmod(0o755)
+                self.idle_setup(settle=0, check=str(chk))
+                name = self.add(f"work{i}", "#!/usr/bin/env python3\nimport os, signal, sys, time\n"
+                                            f"D = {str(d)!r}\n"
+                                            "def term(*a):\n    open(D + '/term', 'w').write('x'); os._exit(143)\n"
+                                            "signal.signal(signal.SIGTERM, term)\n"
+                                            "while not os.path.exists(D + '/go'): time.sleep(0.0002)\n"
+                                            f"time.sleep({delay})\n"
+                                            "open(D + '/completed', 'a').write('x')\n"
+                                            "sys.exit(0)\n")
+                runner = self.start("run")
+                self.wait_until(lambda: f"end {name}" in self.log() or f"preempted {name}" in self.log(), 20,
+                                "the job neither ended nor was preempted")
+                self.stop(runner)
+                if (d / "completed").exists() and not (d / "term").exists():   # it exited 0 before any stop
+                    self.assertNotIn(f"preempted {name}", self.log(), "a job that finished by itself was put back")
+
+    def test_a_preemptions_grace_is_never_longer_than_the_window_ends(self) -> None:
+        self.idle_setup(settle=1, kill_after=1, preempt_grace=30)
+        ready = self.tmp / "ready"
+        name = self.add("stubborn", f"trap '' TERM\ntouch {ready}\nsleep 300\n")
+        runner = self.start("run")
+        self.wait_until(ready.exists, 15, "the job never started")
+        self.set_machine("busy")
+        self.wait_for_log(f"preempted {name}", 8)                # the check within 1 s, KILL 1 s after TERM
+        self.stop(runner)
+
+    def test_a_job_that_exits_0_when_stopped_counts_as_done_and_the_waiter_is_told(self) -> None:
+        self.idle_setup(settle=1, preempt_grace=5)
+        ready = self.tmp / "ready"
+        name = self.add("saves", f"trap 'echo saved; exit 0' TERM\ntouch {ready}\nwhile :; do sleep 0.2; done\n")
+        waiter = self.start("wait", name)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 15, "the job never started")
+        self.set_machine("busy")
+        out, _ = waiter.communicate(timeout=30)
+        self.assertIn(f"{name} ended rc 0", out)
+        self.assertIn("note: it exited 0 while it was being stopped", out)
+        self.assertFalse((self.q / "queue" / f"{name}.sh").exists())
+        self.stop(runner)
+
+    def test_a_job_past_its_deadline_is_not_preempted(self) -> None:
+        self.idle_setup(settle=1, kill_after=30, preempt_grace=1)
+        count = self.tmp / "count"
+        name = self.add("overrun", f"echo run >> {count}\ntrap 'echo got-TERM' TERM\nwhile :; do sleep 0.2; done\n",
+                        "--max-runtime", "3s")
+        runner = self.start("run")
+        self.wait_for_log(f"start {name}", 10)
+        time.sleep(3.6)                       # past its 3 s: timeout sent TERM, and gives it 30 s before KILL
+        self.set_machine("busy")
+        t0 = time.monotonic()
+        self.wait_for_log(f"end {name}", 15)
+        self.assertLess(time.monotonic() - t0, 6, "a busy machine should cut the deadline's grace short")
+        self.assertRegex(self.log(), rf"end {name} rc (124|137) at-max-runtime")
+        self.assertIn("is already stopping at its deadline", self.log())
+        self.assertNotIn(f"preempted {name}", self.log())
+        self.assertFalse((self.q / "queue" / f"{name}.sh").exists())
+        self.assertEqual(text(count).count("run"), 1)
+        self.stop(runner)
+
+    def test_writes_that_fail_do_not_end_the_runner(self) -> None:
+        """As on a full disk: no log line can be written, and at first no record of the running job either."""
+        if os.geteuid() == 0:
+            self.skipTest("root can write anything")
+        self.idle_setup(settle=1)
+        name = self.add("train", "sleep 300\n")
+        (self.q / "runner.log").chmod(0o444)                     # every log line fails
+        record = self.q / "running" / f"{name}.pid"
+        record.mkdir(parents=True)                               # and so does the record of the running job
+        job, queued = self.q / "running" / f"{name}.sh", self.q / "queue" / f"{name}.sh"
+        runner = self.start("run")
+        # the check runs before every try, and has settled after the second: by the fifth the job has been tried
+        self.wait_until(lambda: self.checks.exists() and len(text(self.checks).splitlines()) >= 5, 15, "no checks ran")
+        self.wait_until(queued.exists, 5, "a job that can't be recorded should go back in the queue")
+        self.assertFalse(list((self.q / "logs").glob(f"{name}.*.log")), "it started a job it could not record")
+        self.assertIsNone(runner.poll(), "a write that failed ended the runner")
+        record.rmdir()
+        self.wait_until(lambda: record.is_file() and job.exists(), 15, "with the record writable it should start")
+        time.sleep(1)
+        self.set_machine("busy")
+        self.wait_until(lambda: queued.exists() and not job.exists(), 10, "the job was not stopped and put back")
+        self.assertIsNone(runner.poll(), "a log line that can't be written ended the runner")
+        self.stop(runner)
+
+    def bounded(self, *args: str, seconds: float = 20) -> subprocess.CompletedProcess:
+        """Run a command in its own session with at most 1 GiB of address space per process, 16 MiB of output and
+        `seconds` of time, so one that reads or prints without end fails the test and nothing else."""
+        def limits() -> None:
+            resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (16 << 20, 16 << 20))
+
+        out, err = self.tmp / "bounded.out", self.tmp / "bounded.err"      # files, so the limit holds for output too
+        with out.open("wb") as o, err.open("wb") as e:
+            p = subprocess.Popen([str(NQ), *args], env=self.env, stdout=o, stderr=e, start_new_session=True,
+                                 preexec_fn=limits)
+        try:
+            p.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)                     # its own new session: p and what it started
+            p.wait()
+            self.fail(f"night-queue {' '.join(args)} did not end within {seconds} s")
+        return subprocess.CompletedProcess(args, p.returncode, text(out), text(err))
+
+    def test_a_queue_file_that_is_not_a_plain_small_file_neither_blocks_nor_fills_the_memory(self) -> None:
+        def fifo(path: Path) -> None:
+            os.mkfifo(path)
+
+        def device(path: Path) -> None:
+            path.symlink_to("/dev/zero")
+
+        def huge(path: Path) -> None:                            # 8 GiB without a newline, sparse: no disk is used
+            with path.open("wb") as f:
+                f.truncate(8 << 30)
+
+        for make in (fifo, device, huge):
+            for where in ("hold", "idle", "running/50_gone.pid", "running/50_gone.cg", "running/50_gone.sh"):
+                with self.subTest(kind=make.__name__, file=where):
+                    shutil.rmtree(self.q, ignore_errors=True)
+                    self.idle_setup(open_for=4)
+                    for d in ("queue", "running", "done", "logs"):
+                        (self.q / d).mkdir(parents=True)
+                    (self.q / "running" / "50_gone.sh").write_text("#!/bin/bash\n# owner: x\n")
+                    if where.endswith(".cg"):                    # .cg is read when the record names a scope
+                        boot = text(Path("/proc/sys/kernel/random/boot_id")).strip()
+                        (self.q / "running" / "50_gone.pid").write_text(f"0 0 {boot} night-queue-job-1-50_gone-1.scope\n")
+                    path = self.q / where
+                    path.unlink(missing_ok=True)
+                    make(path)
+                    r = self.bounded("status")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("queue:", r.stdout)
+            for where in ("runner.log", "logs/50_old.2026-01-01_000000.log"):
+                if (make, where) == (huge, "runner.log"):
+                    continue                                     # only the queue writes it, a line at a time
+                with self.subTest(kind=make.__name__, file=where):
+                    shutil.rmtree(self.q, ignore_errors=True)
+                    self.open_for(4)
+                    for d in ("queue", "running", "done", "logs"):
+                        (self.q / d).mkdir(parents=True)
+                    (self.q / "done" / "50_old.2026-01-01_000000.rc0.sh").write_text("#!/bin/bash\n")
+                    make(self.q / where)
+                    self.assertEqual(self.bounded("status").returncode, 0)
+                    r = self.bounded("wait", "50_old")
+                    if where == "runner.log":
+                        self.assertEqual(r.returncode, 2)
+                        self.assertIn("is not a regular file", r.stderr)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertIn("night-queue job 50_old ended rc 0", r.stdout)
+                        self.assertLess(len(r.stdout), 100_000)
+        for make in (fifo, device):
+            with self.subTest(kind=make.__name__, file=".lock"):
+                shutil.rmtree(self.q, ignore_errors=True)
+                self.open_for(4)
+                self.q.mkdir()
+                make(self.q / ".lock")
+                for cmd in ("status", "run"):
+                    r = self.bounded(cmd)
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn(".lock is not a regular file", r.stderr)
+
+    def test_the_runner_works_on_beside_such_files(self) -> None:
+        self.open_for(8)
+        (self.q / "logs").mkdir(parents=True)
+        (self.q / "hold").symlink_to("/dev/zero")
+        os.mkfifo(self.q / "runner.log")                         # nobody reads it: opening it to write would block
+        ran, target = self.tmp / "ran", self.tmp / "target"
+        target.write_text("mine\n")
+        job = self.job("plain", f"echo ran > {ran}\n")
+        r = self.bounded("add", str(job), "--owner", "t", "--purpose", "p")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.q / "running" / "50_plain.pid").symlink_to(target)
+        r = self.bounded("run", seconds=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(text(ran), "ran\n")
+        self.assertEqual(text(target), "mine\n", "the job's record was written through a link")
+
+    def test_a_job_whose_scope_cannot_be_made_ends_as_not_started(self) -> None:
+        fake = self.tmp / "fakebin"
+        fake.mkdir()
+        (fake / "systemd-run").write_text('#!/bin/bash\ncase "$*" in *--unit=*) echo "Failed to start transient scope '
+                                          'unit" >&2; exit 1 ;; esac\nexit 0\n')
+        (fake / "systemd-run").chmod(0o755)
+        self.env["PATH"] = f"{fake}:{self.env['PATH']}"
+        self.open_for(8)
+        ran = self.tmp / "ran"
+        name = self.add("unlucky", f"touch {ran}\n")
+        self.run_window()
+        if not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+            self.skipTest("no cgroup v2, so no scopes are tried")
+        self.assertIn(f"end {name} rc 1 not-started", self.log())
+        self.assertFalse(ran.exists())
+        out = self.nq("wait", name).stdout
+        self.assertIn("it never started: its systemd scope could not be made", out)
+        self.assertIn("Failed to start transient scope unit", out)
+
+    def test_a_flapping_check_is_logged_at_most_once_per_interval(self) -> None:
+        flip = self.tmp / "flip"
+        chk = self.tmp / "flapping"
+        chk.write_text(f"#!/bin/bash\nn=$(( $(cat {flip} 2>/dev/null || echo 0) + 1 )); echo $n > {flip}\n"
+                       '[ $(( n % 2 )) = 0 ] && { echo quiet; exit 0; }\necho "someone"; exit 1\n')
+        chk.chmod(0o755)
+        self.idle_setup(settle=60, check=str(chk), log_every=60)
+        self.add("waits", "echo never\n")
+        runner = self.start("run")
+        self.wait_until(lambda: flip.exists() and int(text(flip)) >= 6, 20, "the check did not run 6 times")
+        self.stop(runner)
+        self.assertEqual(self.log().count("idle check: busy") + self.log().count("idle check: idle"), 1, self.log())
+        self.assertEqual(self.log().count("if it stays idle"), 1, self.log())
+        self.assertRegex(text(self.q / "idle"), r"unlogged [1-9]")
+
+    def test_install_lists_the_queued_jobs_that_may_now_run_by_day(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=2)), hms(now + dt.timedelta(hours=3)))
+        self.add("byday", "true\n")
+        self.add("nightly", "true\n", "--night-only")
+        stub = self.tmp / "check"
+        stub.write_text("#!/bin/sh\necho all quiet\n")
+        stub.chmod(0o755)
+        out = self.nq("install", "--dir", str(self.q), "--idle-check", str(stub), "--no-enable").stdout
+        self.assertIn("1 queued job(s) may now also run outside the window, whenever the machine is idle: 50_byday",
+                      out)
+        self.assertIn("--night-only", out)
+        again = self.nq("install", "--idle-settle", "10m", "--no-enable").stdout   # already set: nothing new to say
+        self.assertNotIn("may now also run", again)
+
     # -- install ---------------------------------------------------------------------------------------------------
     def test_install_writes_settings_units_and_the_command(self) -> None:
         r = self.nq("install", "--start", "00:00", "--stop", "07:50", "--dir", str(self.q), "--policy",
                     "lab research only", "--memory-max", "40G", "--no-enable")
         self.assertIn("not enabled", r.stdout)
-        service = (self.tmp / "units" / "night-queue.service").read_text()
-        timer = (self.tmp / "units" / "night-queue.timer").read_text()
+        service = text(self.tmp / "units" / "night-queue.service")
+        timer = text(self.tmp / "units" / "night-queue.timer")
         self.assertIn(f'ExecStart="{self.tmp}/bin/night-queue" run', service)
         self.assertIn("MemoryMax=40G", service)
         self.assertIn(f"TimeoutStartSec={7 * 3600 + 50 * 60 + 3600 + 900}s", service)  # an hour for a DST night
+        self.assertIn(f"TimeoutStopSec={120 + 30}s", service)   # the runner stops its job (120 s grace) before it dies
         self.assertIn("OnStartupSec=2min", timer)
         self.assertIn("OnCalendar=*-*-* 00:00", timer)
         self.assertIn("Persistent=true", timer)
@@ -829,6 +2059,258 @@ class NightQueue(unittest.TestCase):
         self.assertEqual(kept, ["1800", "30", "20"])
         self.assertEqual(self.nq("install", "--nice", "100", "--no-enable", check=False).returncode, 2)
         self.assertEqual(self.nq("install", "--start", "1:00", "--no-enable", check=False).returncode, 2)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in NEEDED), "needs Linux")
+class StopTargets(unittest.TestCase):
+    """What the script may signal. Its functions are loaded with `kill` and everything else that could reach a process
+    replaced by a printed line, so nothing here can send a signal, whatever the script does."""
+
+    STUBS = ('. "$NQ" version > /dev/null\nset +e\n'
+             'kill() { echo "KILL $*"; }\nsystemctl() { echo "SYSTEMCTL $*"; }\n'
+             'systemd-run() { echo "SYSTEMD-RUN $*"; }\n'
+             'timeout() { if [ "$*" = "--signal=KILL 3 systemctl --user show-environment" ]; then\n'
+             '  if [ -n "$SILENT" ]; then return "$SILENT"; fi; echo "$MANAGER"; else echo "TIMEOUT $*"; fi; }\n'
+             'MANAGER="PATH=/bin" SILENT=""\nsleep() { :; }\nlog() { echo "LOG $*"; }\n'
+             'readonly -f kill systemctl systemd-run timeout sleep log\n'
+             'U=night-queue-job-$QTAG-50_a-20261212000000.scope\n\n'
+             # (its own mark for each shell, or what one case left running would be another's)
+             'M=$QTAG.50_a.20261212$$.0123456789abcdef\n'
+             # a real process with that environment, outside every scope and group named here; it ends by itself
+             'proc() { env "$@" setsid sleep 6 > /dev/null 2>&1 & P=$!; command sleep 0.3; }\n'
+             'elsewhere() { cgroup_of() { if [ "$1" = $$ ]; then echo /x/me; else echo /x/other.scope; fi; }; }\n'
+             'try() { aim "$@"; stop_job 1; echo "rc $?"; }\n')
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="nq-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "config").write_text(f"NQ_DIR={self.tmp}/q\n")
+
+    def sh(self, body: str, **more: str) -> str:
+        env = {**os.environ, "HOME": str(self.tmp), "NIGHT_QUEUE_CONFIG": str(self.tmp / "config"), "NQ": str(NQ), **more}
+        # its own session, so its process group is its own (in a PID namespace an inherited one can read as 0)
+        r = subprocess.run(["bash", "-c", self.STUBS + body], env=env, capture_output=True, text=True, timeout=60,
+                           start_new_session=True)
+        self.assertEqual(r.stderr, "")
+        return r.stdout
+
+    def refused(self, body: str, why: str) -> None:
+        with self.subTest(body=body):
+            out = self.sh(body)
+            self.assertNotRegex(out, "(?m)^(KILL|SYSTEMCTL|SYSTEMD-RUN|TIMEOUT)")
+            self.assertIn("rc 1", out)
+            self.assertRegex(out, f"(?m)^LOG refusing to stop 50_[ab]: .*{why}")
+
+    def test_a_target_that_is_not_the_jobs_own_is_refused(self) -> None:
+        own = 'O=$(cgroup_of $$)\n'
+        # the runner's own cgroup, whatever unit it is said to be, with a scope on record or without one
+        self.refused(own + 'try 50_a "$U" "$O" "" ""', "is not its scope's")
+        self.refused(own + 'try 50_a "${O##*/}" "$O" "" ""', "is not one made for it")
+        self.refused(own + 'try 50_a "" "$O" "" ""', "no scope and no process group")
+        # a cgroup that is the job's by name, but holds the runner (itself, or further down)
+        self.refused('cgroup_of() { echo "/x/$U"; }\ntry 50_a "$U" "/x/$U" "" ""', "holds this process itself")
+        self.refused('cgroup_of() { echo "/x/$U/in/side"; }\ntry 50_a "$U" "/x/$U" "" ""', "holds this process itself")
+        self.refused('cgroup_of() { :; }\ntry 50_a "$U" "/x/$U" "" ""', "own cgroup is unknown")
+        # another job's scope, another queue's, none at all, a path that climbs
+        self.refused('try 50_b "$U" "/x/$U" "" ""', "is not one made for it")
+        self.refused('V=${U/$QTAG/${QTAG}1}; try 50_a "$V" "/x/$V" "" ""', "is not one made for it")
+        self.refused('try 50_a "$U" "" "" ""', "is not its scope's")
+        self.refused('try 50_a "$U" "/x/../$U" "" ""', "is not its scope's")
+        # no scope: never the runner's own group, never a process the runner did not start, never 0, 1 or rubbish
+        self.refused('try 50_a "" "" "$(proc_field $$ 3)" "$(proc_start "$(proc_field $$ 3)")"', "holds this process")
+        self.refused(f'try 50_a "" "" {os.getpid()} 7', "is not the one the runner started|holds this process")
+        for pgid in ("", "0", "1", "-5", "x"):
+            self.refused(f'try 50_a "" "" "{pgid}" ""', "no scope and no process group")
+
+    def test_a_job_with_a_scope_is_never_stopped_by_process_group_instead(self) -> None:
+        other = subprocess.Popen(["sleep", "8"], start_new_session=True)
+        self.refused(f'try 50_a "$U" "" {other.pid} "$(proc_start {other.pid})"', "is not its scope's")
+        self.assertIsNone(other.poll())
+        other.wait()
+
+    def test_only_the_jobs_own_processes_are_signalled(self) -> None:
+        # 101 is in the job's scope, 102 in a cgroup below it, 103 left it after the listing, 104 is the one spared
+        out = self.sh('cgroup_of() { case $1 in 101 | 104) echo "/x/$U" ;; 102) echo "/x/$U/sub" ;;\n'
+                      '  *) echo /x/other ;; esac; }\n'
+                      'job_procs() { printf "%s\\n" 101 102 103 104 $$; }\n'
+                      'aim 50_a "$U" "/x/$U" 104 5; stop_job 1 104')
+        signals = {line for line in out.splitlines() if line.startswith("KILL")}
+        self.assertEqual(signals, {"KILL -TERM 101", "KILL -TERM 102", "KILL -KILL 101", "KILL -KILL 102"})
+
+    def test_without_a_scope_the_cgroup_is_never_used(self) -> None:
+        other = subprocess.Popen(["sleep", "8"], start_new_session=True)
+        out = self.sh(f'try 50_a "" "$(cgroup_of $$)" {other.pid} "$(proc_start {other.pid})"')
+        signals = {line for line in out.splitlines() if line.startswith("KILL")}
+        self.assertEqual(signals, {f"KILL -TERM {other.pid}", f"KILL -KILL {other.pid}"})
+        other.wait()
+
+    def signals(self, body: str, **more: str) -> set[str]:
+        out = self.sh(body, **more)
+        pid = re.search(r"^P (\d+)$", out, re.M)
+        return {x.replace(pid.group(1), "P") if pid else x for x in out.splitlines() if x.startswith("KILL")}
+
+    def test_a_process_with_the_jobs_mark_is_its_own_wherever_it_runs(self) -> None:
+        both = {"KILL -TERM P", "KILL -KILL P"}
+        with_scope = 'elsewhere; try 50_a "$U" "/x/$U" "" "" "$M"; echo "P $P"'
+        no_scope = 'try 50_a "" "" "" "" "$M"; echo "P $P"'           # its timeout process is gone
+        for aim in (with_scope, no_scope):
+            with self.subTest(aim=aim):
+                self.assertEqual(self.signals(f'proc NIGHT_QUEUE_JOB_MARK="$M"; {aim}'), both)
+                # a mark that only looks like it, another run's, the name the check gets it under, none
+                for other in ('NIGHT_QUEUE_JOB_MARK="${M}0"', 'NIGHT_QUEUE_JOB_MARK="x$M"', 'XNIGHT_QUEUE_JOB_MARK="$M"',
+                              'NIGHT_QUEUE_JOB_MARK="${M%f}e"', 'NIGHT_QUEUE_JOB_MARK=', 'NIGHT_QUEUE_RUNNING_MARK="$M"',
+                              'NOTE="a NIGHT_QUEUE_JOB_MARK=$M"', "NOTE=x"):
+                    self.assertEqual(self.signals(f"proc {other}; {aim}"), set(), other)
+        # the one spared, and one that lost the mark (another process by then) after the listing
+        self.assertEqual(self.signals('proc NIGHT_QUEUE_JOB_MARK="$M"; aim 50_a "" "" "" "" "$M"; stop_job 1 "$P"'), set())
+        self.assertEqual(self.signals('proc NOTE=x; job_procs() { echo "$P"; }; aim 50_a "" "" "" "" "$M"; stop_job 1'), set())
+
+    def test_a_mark_that_cannot_be_trusted_is_not_used(self) -> None:
+        self.refused('proc NIGHT_QUEUE_JOB_MARK="$M"; try 50_b "" "" "" "" "$M"', "is not one made for it")
+        for bad in ("x", "$M.", "${M/$QTAG/1$QTAG}", "${M%?}", "${M%?}G", "$QTAG.50_a..0123456789abcdef", "${M/50_a/.*}"):
+            self.refused(f'proc NIGHT_QUEUE_JOB_MARK="{bad}"; try 50_a "" "" "" "" "{bad}"', "is not one made for it")
+        self.refused('proc NIGHT_QUEUE_JOB_MARK=; try 50_a "" "" "" "" ""', "no scope and no process group")
+        # this process is itself one of the job's: never, whatever else is known of the job
+        sure = '50_a "$U" "/x/$U" "" "" "$M"'
+        tag = self.sh("echo $QTAG").strip()
+        mark = {"NIGHT_QUEUE_JOB_MARK": f"{tag}.50_a.20261212000000.0123456789abcdef"}
+        for aim in (sure, '50_a "" "" "" "" "$M"'):
+            out = self.sh(f"M=$NIGHT_QUEUE_JOB_MARK; elsewhere; try {aim}", **mark)
+            self.assertNotIn("KILL", out)
+            self.assertIn("LOG refusing to stop 50_a: this process itself carries its mark", out)
+        # the service manager has it: the mark is dropped, the rest still holds
+        for manager in ('MANAGER=$\'A=1\\nNIGHT_QUEUE_JOB_MARK=\'$M$\'\\nB=2\'', "mark_shared() { true; }"):
+            out = self.sh(f'{manager}; proc NIGHT_QUEUE_JOB_MARK="$M"; try 50_a "" "" "" "" "$M"')
+            self.assertNotIn("KILL", out)
+            self.assertIn("LOG the service manager has the environment of 50_a", out)
+            out = self.sh(f'{manager}; proc NIGHT_QUEUE_JOB_MARK="$M"; elsewhere; job_procs() {{ echo 101; echo "$P"; }}\n'
+                          'cgroup_of() { case $1 in $$) echo /x/me ;; 101) echo "/x/$U" ;; *) echo /x/other ;; esac; }\n'
+                          'try 50_a "$U" "/x/$U" "" "" "$M"')
+            self.assertEqual({x for x in out.splitlines() if x.startswith("KILL")}, {"KILL -TERM 101", "KILL -KILL 101"})
+        # it gets the mark between the TERM and the KILL
+        out = self.sh('proc NIGHT_QUEUE_JOB_MARK="$M"; aim 50_a "" "" "" "" "$M"; signal_job TERM; echo "P $P"\n'
+                      'MANAGER="NIGHT_QUEUE_JOB_MARK=$M"; signal_job KILL; echo "rc $?"')
+        self.assertRegex(out, r"KILL -TERM \d+")
+        self.assertNotIn("KILL -KILL", out)
+
+    def test_a_mark_the_manager_had_is_never_used_again(self) -> None:
+        # it lost the mark again, but what it started meanwhile still carries it; another command reads the record
+        out = self.sh('mkdir -p "$Q/running"; echo "7 8 boot - $M" > "$Q/running/50_a.pid"; proc NIGHT_QUEUE_JOB_MARK="$M"\n'
+                      'MANAGER="NIGHT_QUEUE_JOB_MARK=$M"; aim 50_a "" "" "" "" "$M"; MANAGER=A=1; try 50_a "" "" "" "" "$M"\n'
+                      'cat "$Q/running/50_a.pid"')
+        self.assertNotIn("KILL", out)
+        self.assertIn("\n7 8 boot - -\n", out)
+
+    def test_what_a_silent_manager_may_have_started_is_not_signalled(self) -> None:
+        both = {"KILL -TERM P", "KILL -KILL P"}
+        proc, stop = 'proc NIGHT_QUEUE_JOB_MARK="$M"', 'stop_job 1; echo "P $P"'
+        scope, none = 'elsewhere; aim 50_a "$U" "/x/$U" "" "" "$M"', 'aim 50_a "" "" "" "" "$M"'
+        for aim, rc in ((scope, 124), (scope, 1), (none, 124), (none, 137)):    # (a manager that made the job's scope exists)
+            with self.subTest(aim=aim, rc=rc):
+                # it ran when the manager last said it doesn't have the mark; it started since; it never said so
+                self.assertEqual(self.signals(f"{proc}; {aim}; SILENT={rc}; {stop}"), both)
+                self.assertEqual(self.signals(f"{aim}; SILENT={rc}; {proc}; {stop}"), set())
+                self.assertEqual(self.signals(f"{proc}; SILENT={rc}; {aim}; {stop}"), set())
+                # the idle check still gets it
+                self.assertIn("MARK=1\n", self.sh(f'SILENT={rc}; {aim}; [ "$T_MARK" = "$M" ] && echo MARK=1'))
+        # no scope and an error at once: there is no manager, so nothing else has the mark
+        self.assertEqual(self.signals(f"{proc}; SILENT=1; {none}; {stop}"), both)
+        # what is in the scope is the job's, whatever the manager says
+        out = self.sh('cgroup_of() { if [ "$1" = $$ ]; then echo /x/me; else echo "/x/$U"; fi; }\njob_procs() { echo 101; }\n'
+                      'SILENT=124; try 50_a "$U" "/x/$U" "" "" "$M"')
+        self.assertEqual({x for x in out.splitlines() if x.startswith("KILL")}, {"KILL -TERM 101", "KILL -KILL 101"})
+
+    def test_what_was_left_for_a_silent_manager_is_finished_once_it_answers(self) -> None:
+        # a lost job: the next runner has only its record, and the manager doesn't answer
+        lost = ('mkdir -p "$Q/running" "$Q/done"; echo true > "$Q/running/50_a.sh"; echo "0 0 $(boot_id) - $M" > "$Q/running/50_a.pid"\n'
+                'proc NIGHT_QUEUE_JOB_MARK="$M"; echo "P $P"; SILENT=124; recover_lost runner; finish_left; echo "unfinished $?"\n')
+        done = 'finish_left; echo "finished $?"; ls "$Q/running"; echo end'
+        out = self.sh(lost + 'SILENT=; ' + done)                  # the mark is the job's alone
+        pid = re.search(r"^P (\d+)$", out, re.M).group(1)
+        first, then = out.split("unfinished 1\n")
+        self.assertNotIn("KILL", first)
+        self.assertIn(f"LOG 50_a is stopped, except for what may be someone else's: process(es) {pid} carry its mark", first)
+        self.assertIn("LOG end 50_a rc lost", first)
+        self.assertIn(f"KILL -TERM {pid}\n", then)
+        self.assertTrue(then.endswith("LOG stopped what 50_a had left running\nfinished 0\nend\n"), then)
+        # noted before a reboot (or where the boot can't be told): the mark is from then, so nothing goes by it
+        for boot in ("another-boot", "unknown"):
+            out = self.sh('mkdir -p "$Q/running"; proc NIGHT_QUEUE_JOB_MARK="$M"; boot_id() { echo "${BOOT:-unknown}"; }\n'
+                          f'echo "{boot} $M - -" > "$Q/running/50_a.left"; ' + done, BOOT="this-boot" * (boot != "unknown"))
+            self.assertEqual(out, "finished 0\nend\n", boot)
+        # other things under such a name: removed, and never shown as a job's
+        out = self.sh('mkdir -p "$Q/running/50_full.left/x" "$Q/running/50_empty.left"; ln -s nowhere "$Q/running/50_link.left"\n'
+                      'cmd_status | grep "^left:"; ' + done + '; rm -r "$Q/running/50_full.left"')
+        self.assertEqual(out, "finished 0\n50_full.left\nend\n")
+        # a cancel says what it could not stop
+        out = self.sh(lost.split("SILENT=")[0] + 'SILENT=124; cmd_cancel 50_a')
+        self.assertNotIn("KILL", out)
+        self.assertRegex(out, r"(?m)^stopped 50_a, except for process\(es\) \d+: the service manager doesn't answer")
+        # the manager has it too: what carries it is left alone for good
+        out = self.sh(lost + 'SILENT= MANAGER="NIGHT_QUEUE_JOB_MARK=$M"; ' + done)
+        self.assertNotIn("KILL", out)
+        self.assertIn("LOG the service manager has the environment of 50_a", out)
+        self.assertTrue(out.endswith("finished 0\nend\n"), out)
+
+    def test_a_record_of_another_process_gives_no_group(self) -> None:
+        other = subprocess.Popen(["sleep", "5"], start_new_session=True)
+        out = self.sh(f'mkdir -p "$Q/running"; s=$(proc_start {other.pid}); for start in "$s" "$(( s + 7 ))"; do\n'
+                      f'echo "{other.pid} $start $(boot_id) -" > "$Q/running/50_a.pid"; read_rec 50_a; echo "pid=$REC_PID"; done')
+        self.assertEqual(out.split(), [f"pid={other.pid}", "pid="])
+        other.wait()
+
+    def test_what_is_left_after_a_preemption_gets_the_short_grace(self) -> None:
+        for how, grace in (("PREEMPTED=1", 20), ("LATE=1", 20), (":", 120)):
+            out = self.sh('mkdir -p "$Q/running" "$Q/logs"; printf "true\\n" > "$Q/running/50_a.sh"; SCOPES=0\n'
+                          f'idle_on() {{ true; }}; watch_job() {{ wait "$1"; JOB_RC=1 {how}; }}; job_left() {{ true; }}\n'
+                          'stop_job() { echo "STOP $1"; }; new_mark() { return 1; }\n'
+                          'run_job 50_a 60 "$Q/logs/x.log" $(( $(date +%s) + 60 )) idle 2026-12-12_000000')
+            self.assertIn(f"STOP {grace}\n", out, how)
+
+    def test_a_job_stopped_at_its_deadline_is_recorded_so_whatever_its_own_status(self) -> None:
+        for own, recorded in ((3, 124), (143, 124), (137, 137), (0, 0)):
+            out = self.sh('NQ_IDLE_POLL_S=0; idle_check() { false; }; target_ok() { true; }; stop_job() { true; }\n'
+                          f'( command sleep 1; exit {own} ) & CUR_JOB=50_a LATE="" PREEMPTED=""\n'
+                          'watch_job $! "$(date +%s)"; echo "rc=$JOB_RC late=$LATE preempted=$PREEMPTED"')
+            self.assertIn(f"rc={recorded} late=1 preempted=\n", out, own)
+
+    def test_systemd_has_nothing_to_expand_in_what_starts_a_job(self) -> None:
+        # newer versions expand ${...} in a scope's arguments; older ones don't know the option that turns it off
+        self.assertNotIn("${", self.sh('echo "$IN_SCOPE"'))
+
+    def test_the_aim_is_checked_again_before_every_signal(self) -> None:
+        # between the TERM and the KILL the target stops being the job's: the KILL must not be sent
+        out = self.sh('cgroup_of() { if [ "$1" = $$ ]; then echo /x/me; else echo "/x/$U"; fi; }\n'
+                      'job_procs() { echo 101; }\n'
+                      'aim 50_a "$U" "/x/$U" "" ""; signal_job TERM; T_CG=/x/me; signal_job KILL; echo "rc $?"')
+        self.assertIn("KILL -TERM 101", out)
+        self.assertNotIn("KILL -KILL", out)
+        self.assertIn("rc 1", out)
+
+    def test_a_helper_is_signalled_only_while_it_is_the_runners_child(self) -> None:
+        out = self.sh('command sleep 3 &\nc=$!\nkill_child $c; kill_child $c group; kill_child $PPID; kill_child ""; '
+                      f'kill_child {os.getpid()} group; echo "child $c"')
+        child = re.search(r"child (\d+)", out).group(1)
+        self.assertEqual([x for x in out.splitlines() if x.startswith("KILL")], [f"KILL -TERM {child}"])
+
+    def test_a_runner_that_ends_unexpectedly_stops_its_job(self) -> None:
+        out = self.sh('stop_job() { echo "STOP $T_JOB $T_PGID"; }\nset_aside() { echo "ASIDE $T_JOB"; }\nmark_lost() { echo "LOST $1"; }\n'
+                      'trap on_runner_exit EXIT\nCUR_JOB=50_a CUR_PID=4242 CUR_START=1\n'
+                      'set -e\nfalse\necho not-reached')
+        self.assertIn("LOG runner ended unexpectedly while 50_a ran; stopping it\nSTOP 50_a 4242\nASIDE 50_a\nLOST 50_a", out)
+        self.assertNotIn("not-reached", out)
+
+    def test_the_script_has_no_other_way_to_signal(self) -> None:
+        fn, users = None, set()
+        for line in text(NQ).splitlines():
+            m = re.match(r"(\w+)\(\) \{", line)
+            fn = m.group(1) if m else fn
+            code = re.sub(r"(^|\s)#.*", "", line)
+            if re.search(r'\bkill\s+[-"$]', code):
+                users.add(fn)
+            self.assertNotRegex(code, r"\b(pkill|killall|cgroup\.kill)\b")
+            self.assertNotRegex(code, r"^\s*systemctl --user (stop|kill|restart)\b")
+        self.assertEqual(users, {"signal_job", "kill_child"})
 
 
 if __name__ == "__main__":
