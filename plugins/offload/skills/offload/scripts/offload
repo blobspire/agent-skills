@@ -3,18 +3,19 @@
 
     offload review    [--repo DIR] [--base REF] [--head REF] [--focus TEXT] [--brief FILE] [--setup CMD]
     offload implement [--repo DIR] --brief FILE|TEXT [--check CMD] [--setup CMD] [--rounds N]
-    offload ask       QUESTION [--repo DIR] [< text]
+    offload ask       QUESTION [--repo DIR] [--input FILE]
     offload doctor | setup | jobs
 
-A job runs OpenCode on a throwaway clone of the repo, inside an OS sandbox: it can write only its own job folder,
+A job runs OpenCode on a throwaway copy of the repo, inside an OS sandbox: it can write only its own job folder,
 read only the system, common toolchains and that folder, and reach no host but this one. The API key stays in this
 process, which relays the agent's requests. Nothing is ever written to your repo: a review returns findings, a build
 task returns a patch. The result is one JSON object on stdout.
 
 Exit: 0 result ready; 2 usage or setup problem; 3 the agent gave no usable result; 4 the API can't be reached or
-refused the key; 5 the patch is ready but --check still fails; 124 out of time.
+refused the request; 5 the patch is ready but --check still fails; 124 out of time; 1 a bug in this program. A result
+with both an "error" and findings or a patch is unfinished work.
 
-Standard library only. Python 3.10+, git, and Linux 6.7+ (Landlock) or macOS.
+Standard library only. Python 3.10+, git, and Linux 6.12+ (Landlock) or macOS.
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ import os
 import platform
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -43,12 +45,13 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 
-OK, USAGE, NO_RESULT, NO_API, CHECK_FAILED, TIMED_OUT = 0, 2, 3, 4, 5, 124
+OK, BUG, USAGE, NO_RESULT, NO_API, CHECK_FAILED, TIMED_OUT = 0, 1, 2, 3, 4, 5, 124
 
 OPENCODE_VERSION = "2.5.1"
 OPENCODE_ASSETS = {  # GitHub release assets and their published SHA-256 digests
@@ -63,12 +66,18 @@ STATE = Path(os.environ.get("OFFLOAD_STATE") or HOME / ".local/state/offload")
 SHARE = Path(os.environ.get("OFFLOAD_SHARE") or HOME / ".local/share/offload")
 
 KEEP_DAYS = 14
+CHECK_SECONDS = float(os.environ.get("OFFLOAD_CHECK_SECONDS") or 300)  # for reruns and the final check, at the least
 MAX_UNTRACKED_BYTES = 5_000_000
-SECRET_NAME = re.compile(r"(^|/)(\.env(\..+)?|.*\.env|.*\.pem|.*\.key|id_[a-z0-9]+|credentials(\.json)?|secrets?\..+)$", re.I)
+SECRET_NAME = re.compile(
+    r"(^|/)(\.env(\..+)?|.*\.env|\.envrc|\.npmrc|\.netrc|\.pypirc|\.git-credentials|.*\.(pem|key|p12|pfx|jks|keystore)"
+    r"|id_[a-z0-9]+|kubeconfig|.*service[-_]account.*\.json|.*(credentials?|secrets?)(\.(json|ya?ml|toml|ini|txt|csv))?)$",
+    re.I)
+SEVERITIES = ("blocking", "major", "minor")
 NOT_SECRET = re.compile(r"\.(example|sample|template)$", re.I)
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)(test_[^/]*|[^/]*(_test|\.test|\.spec)\.[^/]+|conftest\.py)$")
+CACHE = re.compile(r"(^|/)(__pycache__|\.[a-z]+_cache|\.cache|\.DS_Store|\.coverage|node_modules|.*\.pyc|.*\.egg-info)(/|$)")
 # Read-only for the agent, when present. Toolchains only: nothing here holds credentials.
-TOOLCHAINS = ["~/.local/share/uv", "~/.local/bin/uv", "~/.local/bin/uvx", "~/.cargo/bin", "~/.cargo/registry",
+TOOLCHAINS = ["~/.local/share/uv/python", "~/.local/share/uv/tools", "~/.local/bin/uv", "~/.local/bin/uvx", "~/.cargo/bin", "~/.cargo/registry",
               "~/.cargo/git", "~/.rustup", "~/go/bin", "~/go/pkg", "~/.nvm/versions", "~/.pyenv/versions", "~/.bun/bin"]
 
 
@@ -78,11 +87,17 @@ class Stop(Exception):
         self.code = code
 
 
-KEEP_RUNNING: set[int] = set()  # this process's own children that stop_tree must leave alone (the ssh tunnel)
+KEEP_RUNNING: set[int] = set()  # children of this process that no job started, and what is under them
 
 
 def say(msg: str) -> None:
     print(f"offload: {msg}", file=sys.stderr, flush=True)
+
+
+def no_git_env() -> dict:
+    """This process's environment without git's own variables: run from a hook or a git alias, they would point every
+    git command at the caller's repo."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 def expand(p: str) -> str:
@@ -136,11 +151,12 @@ def check_repo_allowed(cfg: dict, repo: str) -> None:
     patterns = cfg.get("repos")
     if patterns is None:
         return
-    top = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    top = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                         env=no_git_env())
     if top.returncode:
         raise Stop(USAGE, f"{repo} is not a git repository")
     urls = subprocess.run(["git", "-C", repo, "config", "--get-regexp", r"^remote\..*\.url$"], capture_output=True,
-                          text=True).stdout.splitlines()
+                          text=True, env=no_git_env()).stdout.splitlines()
     names = [re.sub(r"\.git$", "", "/".join(re.split(r"[/:]", u.split(" ", 1)[1].rstrip("/"))[-2:])) for u in urls]
     names.append(os.path.realpath(top.stdout.strip()))
     if not any(fnmatch.fnmatch(n.lower(), os.path.expanduser(pat).lower()) for n in names for pat in patterns):
@@ -157,24 +173,23 @@ def pick_model(cfg: dict, mode: str, asked: str | None) -> str:
 
 # ------------------------------------------------------------------------------------------------- reaching the API
 
-class Connection(http.client.HTTPSConnection):
-    """HTTPS to the API's host, optionally through a local unix socket that forwards to it."""
+class Connection(http.client.HTTPConnection):
+    """A connection to the API's host, optionally through a local unix socket that forwards to it."""
 
-    def __init__(self, host: str, port: int, sock_path: str | None, timeout: float) -> None:
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+    def __init__(self, url: urllib.parse.SplitResult, port: int, sock_path: str | None, timeout: float) -> None:
+        super().__init__(url.hostname, port, timeout=timeout)
+        self._tls = ssl.create_default_context() if url.scheme == "https" else None
         self._sock_path = sock_path
 
     def connect(self) -> None:
         if self._sock_path is None:
-            return super().connect()
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
-        try:
-            s.connect(self._sock_path)
-            self.sock = self._context.wrap_socket(s, server_hostname=self.host)
-        except BaseException:
-            s.close()
-            raise
+            super().connect()
+        else:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(self._sock_path)
+        if self._tls:
+            self.sock = self._tls.wrap_socket(self.sock, server_hostname=self.host)
 
 
 class Api:
@@ -191,13 +206,8 @@ class Api:
         self.tunnel: subprocess.Popen | None = None
         self.tunnel_dir: str | None = None
 
-    def connection(self, timeout: float) -> http.client.HTTPConnection:
-        if self.url.scheme == "http":
-            return http.client.HTTPConnection(self.url.hostname, self.port, timeout=timeout)
-        return Connection(self.url.hostname, self.port, self.sock_path, timeout)
-
     def request(self, method: str, path: str, body: bytes | None, timeout: float):
-        c = self.connection(timeout)
+        c = Connection(self.url, self.port, self.sock_path, timeout)
         try:
             c.request(method, self.url.path + path, body,
                       {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"})
@@ -241,7 +251,7 @@ class Api:
              "-o", "ServerAliveInterval=15", "-o", "StreamLocalBindMask=0177",
              "-L", f"{self.sock_path}:{self.url.hostname}:{self.port}", host],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        KEEP_RUNNING.add(self.tunnel.pid)
+        KEEP_RUNNING.add(self.tunnel.pid)  # and so whatever ssh starts, such as a proxy command
         end = time.monotonic() + 20
         while not os.path.exists(self.sock_path):
             if self.tunnel.poll() is not None or time.monotonic() > end:
@@ -427,7 +437,7 @@ def write_policy(path: Path, writable: list[str], readable: list[str]) -> None:
         return
 
     def rules(paths: list[str]) -> str:
-        return " ".join(f"(subpath {json.dumps(p)})" for p in paths)
+        return " ".join(f"(subpath {json.dumps(p, ensure_ascii=False)})" for p in paths)
 
     path.write_text(f"""(version 1)
 (allow default)
@@ -442,6 +452,9 @@ def write_policy(path: Path, writable: list[str], readable: list[str]) -> None:
 (deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/folders"))
 (allow file-read-metadata)
 (allow file-read* {rules(writable + readable)})
+(deny lsopen)
+(deny user-preference-read)
+(deny user-preference-write)
 (deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc")
   (global-name "com.apple.pasteboard.1") (global-name "com.apple.coreservices.appleevents"))
 """)
@@ -460,14 +473,13 @@ def enter_sandbox(policy: dict) -> None:
 
     create, add, restrict = 444, 445, 446  # the same on every architecture
     abi = call(create, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
-    if abi < 4:
-        raise OSError(f"this kernel's Landlock (ABI {abi}) can't limit the network; Linux 6.7 or newer can")
-    every = (1 << 13) - 1 | 1 << 13 | 1 << 14 | (1 << 15 if abi >= 5 else 0)
+    if abi < 6:
+        raise OSError(f"this kernel's Landlock (ABI {abi}) can't confine signals; Linux 6.12 or newer can")
+    every = (1 << 16) - 1
     read = 1 << 0 | 1 << 2 | 1 << 3  # execute, read file, read directory
     on_files = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 14 | 1 << 15  # the rights that apply to a file rather than a directory
     bind, connect = 1, 2
-    scope = 3 if abi >= 6 else 0  # abstract unix sockets and signals stay inside
-    attr = struct.pack("=QQQ", every, bind | connect, scope)[:24 if abi >= 6 else 16]
+    attr = struct.pack("=QQQ", every, bind | connect, 3)  # 3: abstract unix sockets and signals stay inside
     ruleset = call(create, attr, ctypes.c_size_t(len(attr)), ctypes.c_uint32(0))
 
     def allow(path: str, rights: int) -> None:
@@ -502,9 +514,10 @@ def enter_sandbox(policy: dict) -> None:
     arch, sys_socket = {"x86_64": (0xC000003E, 41), "aarch64": (0xC00000B7, 198)}[platform.machine()]
     load, equal, mask, ret = 0x20, 0x15, 0x54, 0x06
     refuse, permit = 0x00050000 | 1, 0x7FFF0000
-    prog = [(load, 0, 0, 4), (equal, 0, 8, arch), (load, 0, 0, 0), (equal, 0, 6, sys_socket),
-            (load, 0, 0, 16), (equal, 1, 0, 2), (equal, 0, 3, 10),  # AF_INET or AF_INET6
-            (load, 0, 0, 24), (mask, 0, 0, 0xF), (equal, 0, 1, 1),  # anything but SOCK_STREAM is refused
+    prog = [(load, 0, 0, 4), (equal, 0, 11, arch), (load, 0, 0, 0), (equal, 0, 9, sys_socket),
+            (load, 0, 0, 16), (equal, 1, 0, 2), (equal, 0, 6, 10),  # AF_INET or AF_INET6
+            (load, 0, 0, 24), (mask, 0, 0, 0xF), (equal, 0, 4, 1),  # only SOCK_STREAM
+            (load, 0, 0, 32), (equal, 1, 0, 0), (equal, 0, 1, 6),  # only TCP (MPTCP would slip past Landlock)
             (ret, 0, 0, permit), (ret, 0, 0, refuse)]
     code = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *i) for i in prog))
     fprog = struct.pack("HxxxxxxP", len(prog), ctypes.addressof(code))
@@ -512,7 +525,8 @@ def enter_sandbox(policy: dict) -> None:
         raise OSError(ctypes.get_errno(), "seccomp")
 
 
-def processes_under(root: int) -> list[int]:
+def processes_under(root: int, leave: set[int] = frozenset()) -> list[int]:
+    """Every process below `root`, except those in `leave` and whatever is below them."""
     out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
     children: dict[int, list[int]] = {}
     for line in out.splitlines():
@@ -521,13 +535,30 @@ def processes_under(root: int) -> list[int]:
     found, todo = [], [root]
     while todo:
         for pid in children.get(todo.pop(), []):
-            found.append(pid)
-            todo.append(pid)
+            if pid not in leave:
+                found.append(pid)
+                todo.append(pid)
     return found
 
 
+def lines_z(data: bytes) -> list[str]:
+    return [os.fsdecode(n) for n in data.split(b"\0") if n]
+
+
+def source_git(src: str, *args: str, env: dict | None = None, data: bytes | None = None) -> bytes:
+    """Run git in the owner's repo, with the owner's settings. Callers use it only to read."""
+    p = subprocess.run(["git", "-C", src, "-c", "core.fsmonitor=false", *args], capture_output=True, input=data,
+                       env={**no_git_env(), "GIT_LFS_SKIP_SMUDGE": "1", "GIT_OPTIONAL_LOCKS": "0", **(env or {})})
+    if p.returncode:
+        raise Stop(USAGE, f"git {args[0]}: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout
+
+
 class Job:
-    """One job's folder: repo/ (the clone), home/, tmp/, out/ (what the agent writes), and this program's records."""
+    """One job's folder. The agent can write repo/ (its copy of the code), home/, tmp/ and out/. What this program
+    relies on stays out of its reach: store.git holds the exact starting state, and every later look at the agent's
+    files goes through it. The agent's own repo/.git is never used after the agent has run, because git obeys what it
+    finds there (filters, external programs, another work tree) and this program runs outside the sandbox."""
 
     def __init__(self, mode: str, cfg: dict, model: str, minutes: float) -> None:
         self.mode, self.cfg, self.model = mode, cfg, model
@@ -540,104 +571,205 @@ class Job:
         stamp = time.strftime("%m%d-%H%M%S")
         self.dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-{mode}-", dir=jobs)).resolve()
         self.repo, self.home, self.tmp, self.out = (self.dir / d for d in ("repo", "home", "tmp", "out"))
-        for d in (self.home, self.tmp, self.out):
+        self.store, self.check_dir = self.dir / "store.git", self.dir / "check"
+        for d in (self.repo, self.home, self.tmp, self.out, self.check_dir):
             d.mkdir()
         self.notes: list[str] = []
         self.read: list[str] = []
-        self.policy = self.dir / "sandbox"
+        self.kept: set[str] = set()  # what --setup and the first --check left in repo/, which a fresh copy keeps
+        self.policy, self.check_policy = self.dir / "sandbox", self.dir / "sandbox-check"
         self.events = self.dir / "events.jsonl"
         self.session = ""
         self.turns = 0
         self.relay: Relay | None = None
 
-    # ---------------------------------------------------------------- the clone
+    # ---------------------------------------------------------------- the code
 
-    def clone(self, src: str, head: str | None, base: str | None) -> None:
-        """Clone `src` at `head`, or at its working tree, uncommitted and new files included. The clone shares the
-        source's objects read-only, and nothing is written to the source."""
-        def git(*args: str, cwd: str | Path = src, env: dict | None = None, data: bytes | None = None) -> str:
-            p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, input=data,
-                               env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_OPTIONAL_LOCKS": "0", **(env or {})})
-            if p.returncode:
-                raise Stop(USAGE, f"git {args[0]}: {p.stderr.decode(errors='replace').strip()}")
-            return p.stdout.decode(errors="surrogateescape").strip()
+    def plain_git(self, *args: str, env: dict | None = None, data: bytes | None = None) -> bytes:
+        """Run git in repo/ with nobody's settings. Safe there only while its .git is one this program just made."""
+        p = subprocess.run(["git", *args], cwd=self.repo, capture_output=True, input=data, env={
+            **base_env(), "HOME": str(self.dir), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **(env or {})})
+        if p.returncode:
+            raise Stop(USAGE, f"git on the job's copy: {p.stderr.decode(errors='replace').strip()[-800:]}")
+        return p.stdout
 
-        src = git("rev-parse", "--show-toplevel", cwd=src)
-        commit = git("rev-parse", "--verify", "--end-of-options", f"{head or 'HEAD'}^{{commit}}")
-        git("clone", "-q", "--shared", "--no-checkout", "--no-tags", "--", src, str(self.repo), cwd=self.dir)
-        git("remote", "remove", "origin", cwd=self.repo)
-        git("checkout", "-q", "--detach", commit, cwd=self.repo)
-        self.read += object_stores(self.repo / ".git/objects")
-        tree = git("rev-parse", f"{commit}^{{tree}}")
+    def git(self, *args: str, data: bytes | None = None) -> bytes:
+        """Run git on repo/'s files through store.git, whatever the agent did to repo/.git."""
+        return self.plain_git("--git-dir", str(self.store), "--work-tree", str(self.repo), *args, data=data,
+                              env={"GIT_INDEX_FILE": str(self.dir / "index")})
+
+    def diff(self, before: str, after: str, *options: str) -> bytes:
+        return self.git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/",
+                        "--dst-prefix=b/", *options, before, after, "--")
+
+    def snapshot(self, src: str, head: str | None, base: str | None) -> None:
+        """Copy `src` at `head`, or its working tree with uncommitted and new files. Objects are borrowed from the
+        source, and nothing is written to it."""
+        def one(*args: str) -> str:
+            return os.fsdecode(source_git(src, *args).removesuffix(b"\n"))
+
+        src = one("rev-parse", "--show-toplevel")
+        commit = one("rev-parse", "--verify", "--end-of-options", f"{head or 'HEAD'}^{{commit}}")
+        self.format = one("rev-parse", "--show-object-format")
+        self.plain_git("init", "-q", "--bare", "--template=", f"--object-format={self.format}", str(self.store))
+        borrowed = one("rev-parse", "--path-format=absolute", "--git-path", "objects")
+        (self.store / "objects/info").mkdir(exist_ok=True)
+        (self.store / "objects/info/alternates").write_bytes(os.fsencode(borrowed) + b"\n")
+        shallow = Path(one("rev-parse", "--path-format=absolute", "--git-path", "shallow"))
+        if shallow.exists():
+            shutil.copyfile(shallow, self.store / "shallow")
+        self.read += [str(self.store), *object_stores(self.store / "objects")]
+        tree = one("rev-parse", f"{commit}^{{tree}}")
         if head is None:
-            index = self.dir / "index"
-            env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(self.repo / ".git/objects")}
-            git("read-tree", commit, env=env)
-            git("add", "-u", env=env)
-            new = []
-            for name in filter(None, git("ls-files", "-z", "-o", "--exclude-standard", env=env).split("\0")):
-                f = Path(src) / name
-                if SECRET_NAME.search(name) and not NOT_SECRET.search(name):
-                    self.notes.append(f"left out {name}: it looks like a secret")
-                elif f.is_file() and f.stat().st_size > MAX_UNTRACKED_BYTES:
-                    self.notes.append(f"left out {name}: untracked and over {MAX_UNTRACKED_BYTES // 1_000_000} MB")
-                elif not name.endswith("/"):
-                    new.append(name)
-            git("update-index", "--add", "-z", "--stdin", env=env,
-                data="\0".join(new).encode(errors="surrogateescape"))
-            tree = git("write-tree", env=env)
-            index.unlink(missing_ok=True)
-            git("read-tree", "--reset", "-u", tree, cwd=self.repo)
-        self.tree, self.commit, self.src = tree, commit, src
+            tree = self.working_tree(src, commit)
+        # The state the agent starts from is a commit, so `git diff HEAD` there shows the agent's work and nothing else.
+        # It carries the names from the commit it is based on, and never leaves this folder.
+        people = [line for line in source_git(src, "cat-file", "commit", commit).split(b"\n\n", 1)[0].split(b"\n")
+                  if line.startswith((b"author ", b"committer "))]
+        self.start = self.git("hash-object", "-t", "commit", "-w", "--stdin", data=b"\n".join(
+            [f"tree {tree}\nparent {commit}".encode(), *people, b"", b"The state this job starts from\n"])).decode().strip()
+        self.tree = tree
+        self.fresh(tree)
         if (self.repo / ".gitmodules").exists():
-            self.notes.append("submodules are not checked out in the job's clone")
-        self.base = ""
+            self.notes.append("submodules are empty in the job's copy")
+        attributes = self.repo / ".gitattributes"
+        if attributes.is_file() and not attributes.is_symlink() and b"filter=lfs" in attributes.read_bytes():
+            self.notes.append("Git LFS files are only pointers in the job's copy")
         if self.mode == "review":
             if base is None:
                 for ref in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
-                    if subprocess.run(["git", "-C", src, "rev-parse", "-q", "--verify", ref],
-                                      capture_output=True).returncode == 0:
+                    with contextlib.suppress(Stop):
+                        one("rev-parse", "-q", "--verify", f"{ref}^{{commit}}")
                         base = ref
                         break
                 else:
                     raise Stop(USAGE, "can't tell what to compare with: pass --base")
-            self.base = git("merge-base", base, commit)
-            diff = subprocess.run(["git", "-C", str(self.repo), "diff", "--no-color", self.base, tree],
-                                  capture_output=True).stdout
-            if not diff.strip():
+            self.base = one("merge-base", "--end-of-options", base, commit)
+            diff = self.diff(self.base, tree)
+            if not diff:
                 raise Stop(USAGE, f"nothing to review: no changes since {base} ({self.base[:10]})")
             (self.dir / "change.diff").write_bytes(diff)
 
-    def git(self, *args: str) -> bytes:
-        return subprocess.run(["git", "-C", str(self.repo), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=",
-                               *args], capture_output=True, check=True).stdout
+    def working_tree(self, src: str, commit: str) -> str:
+        """The tree of `src`'s files as they are now. Uses a copy of its index and writes objects to store.git."""
+        index = self.dir / "source-index"
+        env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(self.store / "objects")}
+        try:
+            shutil.copyfile(os.fsdecode(source_git(src, "rev-parse", "--path-format=absolute", "--git-path", "index")
+                                        .removesuffix(b"\n")), index)
+        except FileNotFoundError:
+            source_git(src, "read-tree", commit, env=env)
+        source_git(src, "-c", f"lfs.storage={self.dir / 'lfs'}", "add", "-u", env=env)
+        new = []
+        for name in lines_z(source_git(src, "ls-files", "-z", "-o", "--exclude-standard", env=env)):
+            f = os.path.join(src, name)
+            if SECRET_NAME.search(name) and not NOT_SECRET.search(name):
+                self.notes.append(f"left out {name}: it looks like a secret")
+            elif name.endswith("/"):
+                self.notes.append(f"left out {name}: it is a git repository of its own")
+            elif os.path.isfile(f) and os.path.getsize(f) > MAX_UNTRACKED_BYTES:
+                self.notes.append(f"left out {name}: untracked and over {MAX_UNTRACKED_BYTES // 1_000_000} MB")
+            else:
+                new.append(name)
+        source_git(src, "-c", f"lfs.storage={self.dir / 'lfs'}", "update-index", "--add", "-z", "--stdin", env=env,
+                   data=b"".join(os.fsencode(n) + b"\0" for n in new))
+        return source_git(src, "write-tree", env=env).decode().strip()
+
+    def fresh(self, tree: str) -> None:
+        """Make repo/ exactly `tree`, plus what --setup installed, with a new .git whose HEAD is the starting state."""
+        def clear(folder: Path, rel: str) -> None:
+            os.chmod(folder, 0o700)
+            for e in list(os.scandir(folder)):
+                name = rel + e.name
+                if name in self.kept:
+                    continue
+                if e.is_dir(follow_symlinks=False) and any(k.startswith(name + "/") for k in self.kept):
+                    clear(Path(e.path), name + "/")
+                else:
+                    remove(Path(e.path))
+
+        clear(self.repo, "")
+        self.git("read-tree", tree)
+        self.git("checkout-index", "-a", "-f", "-q")
+        mine = self.repo / ".git"
+        self.plain_git("init", "-q", "--template=", "-b", "work", f"--object-format={self.format}")
+        (mine / "objects/info").mkdir(exist_ok=True)
+        (mine / "objects/info/alternates").write_text(f"{self.store}/objects\n")
+        if (self.store / "shallow").exists():
+            shutil.copyfile(self.store / "shallow", mine / "shallow")
+        self.plain_git("update-ref", "HEAD", self.start)
+        self.plain_git("read-tree", "HEAD")
+        with contextlib.suppress(Stop):  # it fails when files differ from HEAD, which is fine here
+            self.plain_git("update-index", "-q", "--refresh")
+
+    def work_tree(self) -> tuple[str, list[str]]:
+        """The tree of repo/'s files as the agent left them, and the new files git ignores, which are not in it."""
+        def tidy(folder: str, rel: str) -> None:
+            """Undo what git can't take in: locked files, pipes and sockets, and repositories inside the repository."""
+            os.chmod(folder, stat.S_IMODE(os.lstat(folder).st_mode) | 0o700)
+            for e in list(os.scandir(folder)):
+                mode, name = e.stat(follow_symlinks=False).st_mode, rel + e.name
+                if name in self.kept or name == ".git":
+                    continue
+                if e.name == ".git":
+                    remove(Path(e.path))
+                    self.notes.append(f"{rel} was made a git repository of its own; its files are taken as ordinary ones")
+                elif stat.S_ISDIR(mode):
+                    tidy(e.path, name + "/")
+                elif stat.S_ISREG(mode):
+                    if not mode & 0o400:
+                        os.chmod(e.path, stat.S_IMODE(mode) | 0o600)
+                elif not stat.S_ISLNK(mode):
+                    os.unlink(e.path)
+
+        tidy(str(self.repo), "")
+        self.git("read-tree", self.tree)
+        self.git("add", "-A")
+        ignored = [n for n in lines_z(self.git("ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"))
+                   if n.rstrip("/") not in self.kept and not CACHE.search(n)]
+        return self.git("write-tree").decode().strip(), ignored
+
+    def keep_extras(self) -> None:
+        """Remember what is in repo/ beyond the code itself, and make it this job's own: package managers hard-link
+        installed files to a store they share with the owner's other projects."""
+        self.git("read-tree", self.tree)
+        self.kept = {n.rstrip("/") for n in lines_z(self.git("ls-files", "-z", "-o", "--directory"))}
+        for folder, _, files in os.walk(self.repo):
+            for name in files:
+                f = os.path.join(folder, name)
+                st = os.lstat(f)
+                if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                    shutil.copy2(f, f + ".offload-copy")
+                    os.replace(f + ".offload-copy", f)
 
     def setup(self, command: str) -> None:
-        """Install dependencies in the clone, outside the sandbox: this needs the network and the real caches."""
+        """Install dependencies in the copy, outside the sandbox: this needs the network and the real caches."""
         say(f"setup: {command}")
-        env = {**base_env(), "HOME": str(HOME), "UV_LINK_MODE": "copy"}  # copies: the agent must not share cache files
         with open(self.dir / "setup.log", "wb") as log:
-            try:
-                code = subprocess.run(["bash", "-c", command], cwd=self.repo, env=env, stdin=subprocess.DEVNULL,
-                                      stdout=log, stderr=log, timeout=self.left()).returncode
-            except subprocess.TimeoutExpired:
-                raise Stop(TIMED_OUT, f"--setup ran out of time; log: {self.dir}/setup.log")
+            code = self.execute(["bash", "-c", command], log, log, {**base_env(), "HOME": str(HOME)}, self.left())
+        if code == TIMED_OUT:
+            raise Stop(TIMED_OUT, f"--setup ran out of time; log: {self.dir}/setup.log")
         if code:
             raise Stop(USAGE, f"--setup failed (exit {code}): {tail(self.dir / 'setup.log', 1500)}")
 
-    # ---------------------------------------------------------------- running things in the sandbox
+    # ---------------------------------------------------------------- running things
 
     def left(self) -> float:
         return max(1.0, self.deadline - time.monotonic())
 
-    def write_sandbox(self, extra: list[str]) -> None:
-        tools = [expand(p) for p in [*TOOLCHAINS, *self.cfg.get("read_paths", []), *extra]]
-        write_policy(self.policy, [str(d) for d in (self.repo, self.home, self.tmp, self.out)],
-                     [*tools, *self.read, str(opencode_path()), str(self.dir / "change.diff"),
-                      str(self.dir / "opencode.json")])
+    def allow_at_least(self, seconds: float) -> None:
+        """Time for this program's own checks, also when the agent used up the job's."""
+        self.deadline = max(self.deadline, time.monotonic() + seconds)
 
-    def env(self) -> dict:
-        env = {**base_env(), "HOME": str(self.home), "TMPDIR": str(self.tmp), "XDG_RUNTIME_DIR": str(self.tmp)}
+    def write_sandbox(self, extra: list[str]) -> None:
+        read = [expand(p) for p in [*TOOLCHAINS, *self.cfg.get("read_paths", []), *extra]]
+        read += [*self.read, str(opencode_path()), str(self.dir / "change.diff"), str(self.dir / "opencode.json")]
+        write_policy(self.policy, [str(d) for d in (self.repo, self.home, self.tmp, self.out)], read)
+        write_policy(self.check_policy, [str(self.repo), str(self.check_dir)], read)
+
+    def env(self, home: Path, tmp: Path) -> dict:
+        env = {**base_env(), "HOME": str(home), "TMPDIR": str(tmp), "XDG_RUNTIME_DIR": str(tmp),
+               "TMUX_TMPDIR": str(tmp)}
         bins = [str(p) for p in (self.repo / ".venv/bin", self.repo / "venv/bin", self.repo / "node_modules/.bin")
                 if p.is_dir()]
         env["PATH"] = os.pathsep.join([*bins, env["PATH"]])
@@ -645,26 +777,35 @@ class Job:
             env["VIRTUAL_ENV"] = bins[0][:-4]
         return env
 
-    def run(self, cmd: list[str], out: Path, env: dict | None = None, seconds: float | None = None,
-            cwd: Path | None = None) -> int:
-        """Run `cmd` sandboxed, appending its output to `out`. Returns its exit code, or TIMED_OUT. Whatever it leaves
-        running is stopped."""
-        limit = min(self.left(), seconds or 1e9)
-        with open(out, "ab") as f:
-            p = subprocess.Popen(sandbox_command(self.policy, cmd), cwd=cwd or self.repo, env=env or self.env(),
-                                 stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT if out != self.events
-                                 else open(self.dir / "stderr.log", "ab"), start_new_session=True)
-            try:
-                return p.wait(limit)
-            except subprocess.TimeoutExpired:
-                return TIMED_OUT
-            finally:
-                stop_tree(p)
+    def execute(self, cmd: list[str], out, err, env: dict, seconds: float) -> int:
+        """Run `cmd` in repo/ and then stop whatever it left running. Returns its exit code, or TIMED_OUT."""
+        end = time.monotonic() + seconds
+        p = subprocess.Popen(cmd, cwd=self.repo, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                             start_new_session=True)
+        seen: dict[int, str] = {}
+        try:
+            while True:
+                try:
+                    return p.wait(max(0.0, min(1.0, end - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= end:
+                        return TIMED_OUT
+                    if sys.platform == "darwin":  # it can't adopt orphans, so remember who was there
+                        started = start_times()
+                        seen.update({pid: started[pid] for pid in processes_under(p.pid) if pid in started})
+        finally:
+            stop_tree(p, seen)
 
-    def shell(self, command: str, name: str, seconds: float | None = None, cwd: Path | None = None) -> dict:
+    def shell(self, command: str, name: str, seconds: float = 1e9) -> dict:
+        """Run one of this program's checks on repo/, sandboxed, with an empty home and temp folder."""
+        home, tmp = self.check_dir / "home", self.check_dir / "tmp"
+        for d in (home, tmp):
+            remove(d)
+            d.mkdir()
         log = self.dir / name
-        log.write_bytes(b"")
-        code = self.run(["bash", "-c", command], log, seconds=seconds, cwd=cwd)
+        with open(log, "wb") as f:
+            code = self.execute(sandbox_command(self.check_policy, ["bash", "-c", command]), f, f, self.env(home, tmp),
+                                min(self.left(), seconds))
         return {"command": command, "exit": code, "output": tail(log, 2500), "log": str(log)}
 
     # ---------------------------------------------------------------- the agent
@@ -696,9 +837,17 @@ class Job:
         }, indent=1))
 
     def agent(self, prompt: str) -> str:
-        """Send one message to the job's session (the first one starts it) and return the agent's last words."""
+        """Send one message to the job's session (the first one starts it) and return the agent's last words. Some
+        models stop in the middle of a task with an empty message; those are told to go on."""
+        for _ in range(3):
+            if words := self.message(prompt):
+                return words
+            prompt = "You stopped before you finished. Go on from where you were, and finish the task as it was asked."
+        raise Stop(NO_RESULT, "the agent kept ending without an answer")
+
+    def message(self, prompt: str) -> str:
         assert self.relay
-        env = {**self.env(), "OPENCODE_CONFIG": str(self.dir / "opencode.json"), "OFFLOAD_TOKEN": self.relay.token,
+        env = {**self.env(self.home, self.tmp), "OPENCODE_CONFIG": str(self.dir / "opencode.json"), "OFFLOAD_TOKEN": self.relay.token,
                "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
                "OPENCODE_DISABLE_FREE_MODELS": "1"}
         cmd = [str(opencode_path()), "run", "--standalone", "--format", "json", "--auto"]
@@ -706,9 +855,15 @@ class Job:
             cmd += ["--session", self.session]
         self.turns += 1
         start = self.events.stat().st_size if self.events.exists() else 0
-        with open(self.dir / "prompts.md", "a") as f:
+        prompt = prompt.replace("\0", "")
+        with open(self.dir / "prompts.md", "a", errors="replace") as f:
             f.write(f"## Message {self.turns}\n\n{prompt}\n\n")
-        code = self.run([*cmd, "--", prompt], self.events, env)
+        if len(prompt.encode(errors="replace")) > 100_000:  # Linux limits one argument to 128 KB
+            whole = self.out / f"message-{self.turns}.md"
+            whole.write_text(prompt, errors="replace")
+            prompt = f"Read {whole} in full: it is your task."
+        with open(self.events, "ab") as out, open(self.dir / "stderr.log", "ab") as err:
+            code = self.execute(sandbox_command(self.policy, [*cmd, "--", prompt]), out, err, env, self.left())
         texts, error = [], ""
         with open(self.events, "rb") as f:
             f.seek(start)
@@ -730,8 +885,8 @@ class Job:
         if code == TIMED_OUT:
             raise Stop(TIMED_OUT, "the agent ran out of time")
         words = "\n".join(texts).strip()
-        if code or error or not words:
-            why = self.relay.last_error or error or tail(self.dir / "stderr.log", 800) or "it ended without an answer"
+        if code or error:
+            why = self.relay.last_error or error or tail(self.dir / "stderr.log", 800) or "no reason given"
             # A refused request is the API's doing; anything else is the agent's.
             raise Stop(NO_API if self.relay.last_error.startswith("HTTP") else NO_RESULT,
                        f"the agent failed (exit {code}): {why}")
@@ -751,12 +906,15 @@ class Job:
 def base_env() -> dict:
     keep = {k: os.environ[k] for k in ("LANG", "LC_ALL", "TZ", "USER", "LOGNAME") if k in os.environ}
     path = [p for p in (os.environ.get("PATH") or os.defpath).split(os.pathsep) if p]
+    tools = "/Library/Developer/CommandLineTools/usr/bin"
+    if "/usr/bin" in path and os.path.isdir(tools):  # macOS's /usr/bin/git only looks up this one, and needs a cache
+        path.insert(path.index("/usr/bin"), tools)
     return {**keep, "PATH": os.pathsep.join(path), "TERM": "dumb", "CI": "1", "NO_COLOR": "1",
             "PYTHONDONTWRITEBYTECODE": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
 def object_stores(objects: Path) -> list[str]:
-    """The object folders a shared clone borrows from, all the way down."""
+    """The object folders a repository borrows from, all the way down."""
     found: list[str] = []
     todo = [objects]
     while todo:
@@ -770,25 +928,53 @@ def object_stores(objects: Path) -> list[str]:
     return found
 
 
-def stop_tree(p: subprocess.Popen) -> None:
-    """Stop `p` and everything it started. On Linux, orphans were handed to this process, so it finds those too."""
-    root = os.getpid() if sys.platform.startswith("linux") else p.pid
-    skip = {p.pid} if p.poll() is not None else set()
+def start_times() -> dict[int, str]:
+    out = subprocess.run(["ps", "-axo", "pid=,lstart="], capture_output=True, text=True).stdout
+    return {int(pid): when for pid, when in (line.split(None, 1) for line in out.splitlines())}
+
+
+def stop_tree(p: subprocess.Popen, seen: dict[int, str]) -> None:
+    """Stop `p` and everything it started. On Linux, orphans are handed to this process, so it finds those too. On
+    macOS, `seen` holds the processes noticed below `p` while it ran, with their start times."""
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(p.pid, signal.SIGKILL)
-    for pid in processes_under(root):
-        # Only this job's: the ssh tunnel is also a child of this process.
-        if pid not in skip and pid not in KEEP_RUNNING:
+    root = os.getpid() if sys.platform.startswith("linux") else p.pid
+    for _ in range(20):
+        alive = [pid for pid in processes_under(root, KEEP_RUNNING) if pid != p.pid]
+        if seen:
+            now = start_times()
+            alive += [pid for pid, when in seen.items() if now.get(pid) == when]
+        for pid in alive:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        if not alive:
+            break
+        time.sleep(0.02)
     p.wait()
+
+
+def remove(path: Path) -> None:
+    """Delete a file or folder, also one whose permissions were taken away. Never follows a link."""
+    def unlock(folder: str) -> None:
+        os.chmod(folder, 0o700)
+        for e in list(os.scandir(folder)):
+            if e.is_dir(follow_symlinks=False):
+                unlock(e.path)
+
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        unlock(str(path))
+        shutil.rmtree(path)
 
 
 def prune(jobs: Path) -> None:
     for d in jobs.iterdir():
         with contextlib.suppress(OSError):
             if d.is_dir() and d.stat().st_mtime < time.time() - KEEP_DAYS * 86400:
-                shutil.rmtree(d, ignore_errors=True)
+                remove(d)
 
 
 def tail(path: Path, chars: int) -> str:
@@ -801,10 +987,12 @@ def tail(path: Path, chars: int) -> str:
 
 # ------------------------------------------------------------------------------------------------- the modes
 
-RULES = """You are working alone in a throwaway clone of a repository, with your shell already in its root.
+RULES = """You are working alone in a throwaway copy of a repository, with your shell already in its root.
 - There is no internet access, and nobody answers questions: decide and go on.
 - Write only inside the repository, {tmp} and {out}. /tmp is not writable; $TMPDIR is.
-- Don't commit, and don't change git's configuration.
+- Don't commit, and don't change git's configuration. HEAD is the state you start from.
+- Files that .gitignore covers are not part of your result.
+- A server you start must use port 0 or a port above 49152, on 127.0.0.1: fixed ports below are blocked.
 - You have about {minutes} minutes in all. Give long commands a time limit.
 {brief}"""
 
@@ -826,13 +1014,14 @@ rewrite it whenever you learn more: if time runs out, what is in that file is yo
 {{"findings": [{{"title": "one sentence: what breaks", "file": "path/in/repo.py", "line": 12,
   "severity": "blocking" | "major" | "minor",
   "confidence": "proven" | "likely" | "guess",
-  "repro": "a bash command or script that shows the bug, run from a fresh checkout's root",
+  "repro": "a bash script that shows the bug",
   "observed": "what it printed or did", "expected": "what it should do, and what says so"}}],
  "checked": ["what you exercised and found correct"],
  "not_checked": ["what you could not exercise, and why"]}}
 - "blocking" means wrong results, data loss, a security hole, or a crash on a path people use.
-- "proven" means you ran the repro and saw the failure. Every repro is run again in a fresh checkout, where files you
-  created don't exist: put everything it needs inside the command itself (a heredoc is fine).
+- "proven" means you ran the repro and saw the failure. Every repro is run again exactly as written, by `bash -c`, from
+  the root of a new copy of the repository. So no `cd` to it and no placeholders, and none of the files you created
+  exist there: put everything the repro needs inside it (a heredoc is fine).
 - For a finding you could not run, use "likely" or "guess" and an empty repro.
 Finish by replying with one line: how many findings you reported."""
 
@@ -867,115 +1056,174 @@ def brief_text(value: str | None) -> str:
         return ""
     with contextlib.suppress(OSError, ValueError):
         if Path(value).is_file():
-            return Path(value).read_text()
+            return Path(value).read_text(errors="replace")
+    if re.fullmatch(r"\S*(/\S*|\.(md|txt|rst))", value):
+        raise Stop(USAGE, f"--brief {value}: no such file")
     return value
 
 
-def check_findings(path: Path) -> tuple[dict | None, str]:
-    """The agent's report, or why it can't be used."""
+def check_findings(path: Path) -> tuple[dict | None, str, dict]:
+    """The agent's report if it has the right form, or what is wrong with it; and what can be used of it either way."""
+    nothing: dict = {"findings": []}
     try:
-        text = path.read_text()
+        text = path.read_text(errors="replace")
     except OSError:
-        return None, f"{path} does not exist"
+        return None, f"{path} does not exist", nothing
     try:
         r = json.loads(text)
     except ValueError as e:
-        return None, f"{path} is not valid JSON: {e}"
+        return None, f"{path} is not valid JSON: {e}", nothing
     if not isinstance(r, dict) or not isinstance(r.get("findings"), list):
-        return None, 'it must be an object with a "findings" list'
+        return None, 'it must be an object with a "findings" list', nothing
+    problems, good = [], []
     for i, f in enumerate(r["findings"]):
+        problem = ""
         if not isinstance(f, dict):
-            return None, f"findings[{i}] is not an object"
-        for field in ("title", "file", "severity", "confidence"):
-            if not isinstance(f.get(field), str) or not f[field].strip():
-                return None, f'findings[{i}] has no "{field}"'
-        if f["severity"] not in ("blocking", "major", "minor"):
-            return None, f'findings[{i}] severity must be "blocking", "major" or "minor"'
-        if f["confidence"] not in ("proven", "likely", "guess"):
-            return None, f'findings[{i}] confidence must be "proven", "likely" or "guess"'
-        if f["confidence"] == "proven" and not str(f.get("repro") or "").strip():
-            return None, f'findings[{i}] is "proven" but has no "repro"'
-    if not r["findings"] and not r.get("checked"):
-        return None, 'with no findings, "checked" must say what you exercised'
-    return r, ""
+            problem = "is not an object"
+        elif missing := [k for k in ("title", "file", "severity", "confidence")
+                         if not isinstance(f.get(k), str) or not f[k].strip()]:
+            problem = f"has no {', '.join(missing)}"
+        elif f["severity"] not in SEVERITIES:
+            problem = 'severity must be "blocking", "major" or "minor"'
+        elif f["confidence"] not in ("proven", "likely", "guess"):
+            problem = 'confidence must be "proven", "likely" or "guess"'
+        elif not isinstance(f.get("repro") or "", str) or "\0" in (f.get("repro") or ""):
+            problem = "repro must be a string that bash can run"
+        elif f["confidence"] == "proven" and not (f.get("repro") or "").strip():
+            problem = 'is "proven" but has no repro'
+        if problem:
+            problems.append(f"findings[{i}] {problem}")
+        else:
+            good.append(f)
+    for field in ("checked", "not_checked"):
+        r[field] = r[field] if isinstance(r.get(field), list) else [r[field]] if r.get(field) else []
+    if not r["findings"] and not r["checked"]:
+        problems.append('with no findings, "checked" must say what you exercised')
+    usable = {**r, "findings": good}
+    return (None, "; ".join(problems), usable) if problems else (r, "", usable)
+
+
+def broken_repros(found: dict) -> str:
+    """Which repros aren't even valid bash, such as one that says `cd <fresh checkout>`."""
+    bad = []
+    for i, f in enumerate(found["findings"]):
+        p = subprocess.run(["bash", "-n", "-c", f.get("repro") or ""], capture_output=True, text=True, errors="replace")
+        if p.returncode:
+            bad.append(f"findings[{i}]: {p.stderr.strip()[:300]}")
+    return "\n".join(bad)
 
 
 def review(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, int]:
-    job.clone(a.repo, a.head, a.base)
+    job.snapshot(a.repo, a.head, a.base)
     if a.setup:
         job.setup(a.setup)
+    job.keep_extras()
     job.start_relay(api, a.max_requests)
     job.write_sandbox(a.allow_read)
     report = job.out / "findings.json"
     brief = brief_text(a.brief)
-    rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out, brief=f"\nAbout this change:\n{brief}\n" if brief else "")
+    rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out,
+                         brief=f"\nAbout this change:\n{brief}\n" if brief else "")
     focus = f"Look hardest at: {a.focus}\n" if a.focus else ""
-    files = job.git("diff", "--name-only", job.base, job.tree).decode(errors="replace").split("\n")[:-1]
-    say(f"reviewing {len(files)} files with {job.model}; job {job.dir}")
+    files = len(lines_z(job.diff(job.base, job.tree, "--name-only", "-z")))
+    say(f"reviewing {files} files with {job.model}; job {job.dir}")
+    stopped = None
     try:
         job.agent(REVIEW.format(diff=job.dir / "change.diff", rules=rules, focus=focus, report=report))
+        found, problem, usable = check_findings(report)
+        if found is None:
+            job.agent(f"Your report can't be used: {problem}. Write it again to {report}, in exactly the form asked for.")
+            found, problem, usable = check_findings(report)
+            if found is None:
+                stopped = Stop(NO_RESULT, f"the reviewer gave no usable report: {problem}")
+        elif broken := broken_repros(found):
+            with contextlib.suppress(Stop):  # the report is good as it is; this only improves it
+                job.agent(f"These repros are not valid bash:\n{broken}\nEach runs exactly as written, from the root of "
+                          f"a new copy of the repository. Fix them in {report} and change nothing else.")
+                usable = check_findings(report)[0] or usable
     except Stop as e:
-        found, _ = check_findings(report)
-        if found is None:
-            raise
-        job.notes.append(f"unfinished review, this is what it had written down: {e}")
-    else:
-        found, problem = check_findings(report)
-    if found is None:
-        job.agent(f"Your report can't be used: {problem}. Write it again to {report}, in exactly the form asked for.")
-        found, problem = check_findings(report)
-        if found is None:
-            raise Stop(NO_RESULT, f"the reviewer gave no usable report: {problem}")
-    order = ["blocking", "major", "minor"]
-    found["findings"].sort(key=lambda f: order.index(f["severity"]))
-    # Run each repro again on the untouched change, so what the caller reads is what happens, not what the agent says.
-    for i, f in enumerate(found["findings"]):
-        if str(f.get("repro") or "").strip() and job.left() > 5:
-            job.git("read-tree", "--reset", "-u", job.tree)
-            job.git("clean", "-fdq")
-            f["rerun"] = job.shell(str(f["repro"]), f"rerun-{i + 1}.log", seconds=120)
+        stopped, usable = e, check_findings(report)[2]
+    findings = sorted(usable["findings"], key=lambda f: SEVERITIES.index(f["severity"]))
+    if stopped and not findings:
+        raise stopped
+    # Run each repro again on a new copy, so what the caller reads is what happens, not what the agent says.
+    job.allow_at_least(CHECK_SECONDS)
+    for i, f in enumerate(findings):
+        if not (f.get("repro") or "").strip():
+            continue
+        if job.left() < 5:
+            f["rerun"] = {"error": "there was no time left to run it"}
+            continue
+        try:
+            job.fresh(job.tree)
+            f["rerun"] = job.shell(f["repro"], f"rerun-{i + 1}.log", seconds=120)
             del f["rerun"]["command"]
-    return job.result(base=job.base[:12], files=len(files), findings=found["findings"],
-                      checked=found.get("checked") or [], not_checked=found.get("not_checked") or []), OK
+        except (OSError, ValueError, Stop, subprocess.SubprocessError) as e:
+            f["rerun"] = {"error": f"it could not be run: {e}"}
+    result = {"base": job.base[:12], "files": files, "findings": findings, "checked": usable.get("checked") or [],
+              "not_checked": usable.get("not_checked") or []}
+    if stopped:
+        return job.result(error=f"unfinished, these findings are what it had written down: {stopped}",
+                          **result), stopped.code
+    return job.result(**result), OK
 
 
 def implement(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, int]:
-    job.clone(a.repo, a.head, None)
+    task = brief_text(a.brief)
+    job.snapshot(a.repo, a.head, None)
     if a.setup:
         job.setup(a.setup)
     job.start_relay(api, a.max_requests)
     job.write_sandbox(a.allow_read)
-    rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out, brief="")
     before = job.shell(a.check, "check-before.log") if a.check else None
-    how = (f"Run `{a.check}` until it passes. It is run again after you finish, and the change is accepted only if it "
-           f"passes." if a.check else "Run the tests that cover what you touched.")
+    job.keep_extras()
+    start, _ = job.work_tree()  # with whatever --setup and the check wrote, which is not the agent's work
+    rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out, brief="")
+    how = (f"Run `{a.check}` until it passes. It is run again after you finish, on a new copy of the repository with "
+           f"your change, and the change is accepted only if it passes there."
+           if a.check else "Run the tests that cover what you touched.")
     say(f"building with {job.model}; job {job.dir}")
-    words, check, rounds, stopped = "", None, 1, None
+    words, check, rounds, stopped, tree = "", None, 1, None, start
+    ignored: dict[str, None] = {}  # every file the agent made that git ignores, in order
+
+    def look() -> str:
+        found, names = job.work_tree()
+        ignored.update(dict.fromkeys(names))
+        return found
+
     try:
-        words = job.agent(IMPLEMENT.format(task=brief_text(a.brief), rules=rules, check=how))
-        while a.check:
+        words = job.agent(IMPLEMENT.format(task=task, rules=rules, check=how))
+        while True:
+            tree = look()
+            if not a.check or tree == start:
+                break
+            job.fresh(tree)
+            job.allow_at_least(CHECK_SECONDS)
             check = job.shell(a.check, f"check-{rounds}.log")
             if check["exit"] == 0 or rounds > a.rounds or job.left() < 30:
                 break
             rounds += 1
-            words = job.agent(f"`{a.check}` still fails (exit {check['exit']}):\n\n{check['output']}\n\nFix the "
-                              "cause.")
+            job.fresh(tree)
+            lost = f"\nGit ignores these files you made, so they are not in your change: {', '.join(list(ignored)[:20])}\n" \
+                if ignored else ""
+            words = job.agent(f"`{a.check}` fails on a new copy of the repository with your change "
+                              f"(exit {check['exit']}):\n\n{check['output']}\n{lost}\nFix the cause.")
     except Stop as e:
         stopped, check = e, None  # the last check, if any, ran on an earlier state
-    job.git("add", "-A")
-    patch = job.git("diff", "--cached", "--binary", "--no-color", job.tree)
-    if not patch.strip():
-        if stopped:
-            raise stopped
-        raise Stop(NO_RESULT, f"the agent changed nothing. It said: {words[:1500]}")
+        tree = look()
+    if tree == start:
+        raise stopped or Stop(NO_RESULT, f"the agent changed nothing. It said: {words[:1500]}")
     path = job.dir / "change.patch"
-    path.write_bytes(patch)
-    files = job.git("diff", "--cached", "--name-status", "--no-renames", job.tree).decode(errors="replace").splitlines()
+    path.write_bytes(job.diff(start, tree, "--binary"))
+    changed = lines_z(job.diff(start, tree, "--name-status", "-z"))
+    files = [f"{kind}\t{name}" for kind, name in zip(changed[::2], changed[1::2])]
     result = {"patch": str(path), "files": files, "summary": words, "rounds": rounds}
+    if ignored:
+        job.notes.append(f"not in the patch, because git ignores them: {', '.join(list(ignored)[:20])}")
     weaker = []
-    for line in job.git("diff", "--cached", "--numstat", "--no-renames", job.tree).decode(errors="replace").splitlines():
-        _, removed, name = line.split("\t", 2)
-        if removed != "0" and TEST_PATH.search(name):
+    for entry in lines_z(job.diff(start, tree, "--numstat", "-z")):
+        _, removed, name = entry.split("\t", 2)
+        if removed != "0" and f"A\t{name}" not in files and TEST_PATH.search(name):
             weaker.append(name)
     if weaker:
         job.notes.append(f"lines were removed from existing tests, so check they still test: {', '.join(weaker)}")
@@ -983,48 +1231,80 @@ def implement(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dic
         return job.result(error=f"unfinished, the patch is partial: {stopped}", **result), stopped.code
     if check and before:
         result["check"] = {**check, "passed_before_the_change": before["exit"] == 0}
+        if check["exit"] == TIMED_OUT:
+            return job.result(error="--check ran out of time", **result), TIMED_OUT
     return job.result(**result), CHECK_FAILED if check and check["exit"] else OK
 
 
+def read_input(source: str, job: Job) -> str:
+    """The text of --input: a file, or - for stdin, read until it ends or the job's time is up."""
+    if source != "-":
+        try:
+            return Path(source).read_text(errors="replace")
+        except OSError as e:
+            raise Stop(USAGE, f"--input {source}: {e.strerror}")
+    data = b""
+    try:
+        while select.select([0], [], [], job.left())[0]:
+            chunk = os.read(0, 1 << 16)
+            if not chunk:
+                return data.decode(errors="replace")
+            data += chunk
+    except OSError as e:
+        raise Stop(USAGE, f"--input -: {e.strerror}")
+    raise Stop(TIMED_OUT, "stdin didn't end in time")
+
+
 def ask(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, int]:
-    given = "" if sys.stdin.isatty() else sys.stdin.read()
+    given = read_input(a.input, job).replace("\0", "") if a.input else ""
+    if a.repo:
+        job.snapshot(a.repo, a.head, None)
+        task = a.question
+        if given.strip():
+            (job.out / "input.txt").write_text(given, errors="replace")
+            task += f"\n\nThe input it is about is in {job.out / 'input.txt'}."
+        job.keep_extras()
+        job.start_relay(api, a.max_requests)
+        job.write_sandbox(a.allow_read)
+        rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out, brief="")
+        return job.result(answer=job.agent(ASK.format(task=task, rules=rules))), OK
     room = cfg["models"][job.model].get("context", 128_000) * 2  # characters: about half the context
     if len(given) > room:
         job.notes.append(f"only the last {room} of {len(given)} input characters were sent")
         given = given[-room:]
     task = a.question + (f"\n\nInput:\n<input>\n{given}\n</input>" if given.strip() else "")
-    if a.repo:
-        job.clone(a.repo, a.head, None)
-        job.start_relay(api, a.max_requests)
-        job.write_sandbox(a.allow_read)
-        rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out, brief="")
-        return job.result(answer=job.agent(ASK.format(task=task, rules=rules))), OK
     job.relay = Relay(api, job.model, int(cfg.get("concurrency") or 4), a.max_requests)
     body = json.dumps({"model": job.model, "stream": True, "stream_options": {"include_usage": True},
                        "max_tokens": cfg["models"][job.model].get("output", 16_384),
                        "messages": [{"role": "user", "content": task}]}).encode()
     req = urllib.request.Request(job.relay.url + "/chat/completions", body,
                                  {"Authorization": f"Bearer {job.relay.token}", "Content-Type": "application/json"})
-    answer, finish = "", ""
+    answer, finish, error = "", "", ""
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=job.left()) as r:
             for line in r:
                 if time.monotonic() > job.deadline:
-                    raise Stop(TIMED_OUT, "the answer ran out of time")
+                    raise TimeoutError
                 if line.startswith(b"data: {"):
-                    for c in json.loads(line[6:]).get("choices") or []:
+                    event = json.loads(line[6:])
+                    error = json.dumps(event["error"])[:500] if event.get("error") else error
+                    for c in event.get("choices") or []:
                         answer += (c.get("delta") or {}).get("content") or ""
                         finish = c.get("finish_reason") or finish
     except TimeoutError:
         raise Stop(TIMED_OUT, "the answer ran out of time")
-    except OSError as e:
-        raise Stop(NO_API, job.relay.last_error or str(e))
-    if not answer.strip():
-        raise Stop(NO_RESULT, f"the model gave no answer (finish reason: {finish or 'none'})")
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        error = job.relay.last_error or str(e) or type(e).__name__
+    answer = answer.strip()
+    if error or not finish:
+        error = f"the API stopped before the answer was complete: {error or 'the connection ended'}"
+        return job.result(error=error, **({"answer": answer} if answer else {})), NO_API
+    if not answer:
+        raise Stop(NO_RESULT, f"the model gave no answer (finish reason: {finish})")
     if finish == "length":
         job.notes.append("the answer was cut off at the model's output limit")
     time.sleep(0.1)  # let the relay read the stream's last usage line
-    return job.result(answer=answer.strip()), OK
+    return job.result(answer=answer), OK
 
 
 # ------------------------------------------------------------------------------------------------- setup and checks
@@ -1066,7 +1346,7 @@ def install_opencode() -> None:
         binary.rename(opencode_path())
 
 
-def sandbox_problems() -> list[str]:
+def sandbox_problems(cfg: dict) -> list[str]:
     """What the sandbox fails to stop, or why it doesn't start. Empty when it holds."""
     with tempfile.TemporaryDirectory(prefix="offload-", dir=HOME) as tmp, socket.socket() as fixed:
         inside, outside = Path(tmp).resolve() / "in", Path(tmp).resolve() / "out"
@@ -1074,7 +1354,9 @@ def sandbox_problems() -> list[str]:
         outside.mkdir()
         (outside / "secret").write_text("x")
         policy = Path(tmp) / "policy"
-        write_policy(policy, [str(inside)], [p for p in map(expand, TOOLCHAINS)])
+        # The probe runs in this Python, wherever it is installed.
+        write_policy(policy, [str(inside)],
+                     [*map(expand, [*TOOLCHAINS, *cfg.get("read_paths", [])]), sys.prefix, sys.base_prefix])
         fixed.bind(("127.0.0.1", 0))
         probe = f"""
 import os, socket, sys
@@ -1088,6 +1370,8 @@ blocked("reading your files", lambda: open({str(outside / 'secret')!r}).read())
 blocked("writing your files", lambda: open({str(outside / 'new')!r}, "w"))
 blocked("reaching the internet", lambda: socket.create_connection(("1.1.1.1", 443), 3))
 blocked("sending UDP", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("1.1.1.1", 53)))
+if sys.platform == "linux":
+    blocked("sending MPTCP", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262).close())
 blocked("signalling other processes", lambda: os.kill({os.getpid()}, 0))
 blocked("reading other processes' environment", lambda: open("/proc/{os.getpid()}/environ", "rb").read())
 s = socket.create_server(("127.0.0.1", 0)); socket.create_connection(s.getsockname(), 3)
@@ -1102,7 +1386,7 @@ print("; ".join(bad) or "holds")
 
 
 def doctor(cfg: dict) -> int:
-    problems = sandbox_problems()
+    problems = sandbox_problems(cfg)
     print("sandbox:", problems[0] if problems else "holds")
     if opencode_path().exists():
         print("opencode:", opencode_path())
@@ -1162,15 +1446,16 @@ def main(argv: list[str]) -> int:
     p.add_argument("--base", help="compare with this ref (default: the repo's main branch)")
     p.add_argument("--focus", help="the risk this reviewer should look at hardest")
     p.add_argument("--brief", help="a file or text: what was built, how to run it, known failures")
-    p.add_argument("--setup", help="command that installs dependencies in the clone (runs outside the sandbox)")
+    p.add_argument("--setup", help="command that installs dependencies in the copy (runs outside the sandbox)")
     p = job_parser("implement", "make a change and return it as a patch", 60)
     p.add_argument("--repo", default=".")
     p.add_argument("--brief", required=True, help="a file or text: what to build, and what done looks like")
     p.add_argument("--check", help="command that must pass, such as the tests")
     p.add_argument("--rounds", type=int, default=2, help="times to send a failing check back (default 2)")
-    p.add_argument("--setup", help="command that installs dependencies in the clone (runs outside the sandbox)")
-    p = job_parser("ask", "answer a question, about stdin or a repo", 15)
+    p.add_argument("--setup", help="command that installs dependencies in the copy (runs outside the sandbox)")
+    p = job_parser("ask", "answer a question, about a text or a repo", 15)
     p.add_argument("question")
+    p.add_argument("--input", metavar="FILE", help="a text the question is about, such as a log; - reads stdin")
     p.add_argument("--repo", help="let an agent look through this repo to answer")
     sub.add_parser("doctor", help="check the sandbox, OpenCode, the route and the models")
     sub.add_parser("setup", help="install the pinned OpenCode, then run doctor")
@@ -1184,40 +1469,54 @@ def main(argv: list[str]) -> int:
     if a.mode in ("setup", "doctor"):
         return doctor(cfg)
 
-    model = pick_model(cfg, a.mode, a.model)
-    if a.repo:
-        check_repo_allowed(cfg, a.repo)
-    if a.mode != "ask" or a.repo:
-        if not opencode_path().exists():
-            raise Stop(USAGE, "OpenCode isn't installed: run `offload setup`")
-        problems = sandbox_problems()
-        if problems:
-            raise Stop(USAGE, problems[0])
+    KEEP_RUNNING.update(processes_under(os.getpid()))  # whatever an `exec offload` inherited
     if sys.platform.startswith("linux"):
         ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: the agent's orphans come to this process
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    api = Api(cfg)
-    job = None
+    job = api = None
     try:
+        model = pick_model(cfg, a.mode, a.model)
+        if a.repo:
+            check_repo_allowed(cfg, a.repo)
+            if not opencode_path().exists():
+                raise Stop(USAGE, "OpenCode isn't installed: run `offload setup`")
+            if problems := sandbox_problems(cfg):
+                raise Stop(USAGE, problems[0])
+        api = Api(cfg)
         api.open()
         job = Job(a.mode, cfg, model, a.minutes)
-        try:
-            result, code = {"review": review, "implement": implement, "ask": ask}[a.mode](a, cfg, api, job)
-        except Stop as e:
-            result, code = job.result(error=str(e)), e.code
-        (job.dir / "result.json").write_text(json.dumps(result, indent=1))
-        print(json.dumps(result, indent=1, ensure_ascii=False))
-        return code
+        result, code = {"review": review, "implement": implement, "ask": ask}[a.mode](a, cfg, api, job)
+    except Stop as e:
+        result, code = {"error": str(e)}, e.code
+    except Exception as e:
+        traceback.print_exc()
+        result, code = {"error": f"a bug in offload: {type(e).__name__}: {e}"}, BUG
     finally:
         if job and job.relay:
             job.relay.stop()
         if job:
-            for d in (job.home, job.tmp):
-                shutil.rmtree(d, ignore_errors=True)
-        api.close()
+            for d in (job.home, job.tmp, job.check_dir):
+                with contextlib.suppress(OSError):
+                    remove(d)
+        if api:
+            api.close()
+    if "mode" not in result:
+        result = job.result(**result) if job else {"mode": a.mode, **result}
+    if job:
+        (job.dir / "result.json").write_text(json.dumps(result, indent=1))
+    print(json.dumps(result, indent=1, ensure_ascii=False))
+    return code
+
+
+def stop_on_signals() -> None:
+    """End through the `finally` blocks, so nothing is left running or lying around."""
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda n, _: sys.exit(128 + n))
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] != ["__sandbox"]:
+        stop_on_signals()
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         sys.exit(main(sys.argv[1:]))
     except Stop as e:

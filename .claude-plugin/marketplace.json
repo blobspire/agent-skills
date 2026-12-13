@@ -33,7 +33,7 @@
     {
       "name": "offload",
       "source": "./plugins/offload",
-      "description": "Hand reviews, boilerplate, small features and questions to agents on another LLM API: each job runs OpenCode on a throwaway clone in an OS sandbox, and returns findings with re-run repros, or a patch with its test result."
+      "description": "Hand reviews, boilerplate, small features and questions to agents on another LLM API: each job runs OpenCode on a throwaway copy in an OS sandbox, and returns findings with re-run repros, or a patch with its test result."
     },
     {
       "name": "synced-episode-viewer",
