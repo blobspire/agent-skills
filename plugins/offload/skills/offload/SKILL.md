@@ -58,12 +58,14 @@ two of them. So an empty list doesn't show that a change is safe to ship.
 
 Write the brief for someone who has never seen the project: the files to touch, the behaviour wanted with an example,
 what is out of scope, and what done looks like. `--check` is the gate. The tool runs it after the agent stops, on a new
-copy of the repo with the patch applied, and sends a failure back up to `--rounds` times (default 2).
+copy of the repo with the patch applied, and sends a failure back up to `--rounds` times (default 2). What `--setup`
+installed is put back as it was first, so a change the agent made there can't make the check pass.
 
 The result names a `patch`. Read it before you apply it (`git apply <patch>`), then run the checks in your own tree:
 - `check.passed_before_the_change: true` means the check proves nothing about the new behaviour;
 - a note that lines were removed from existing tests means the gate may have been weakened;
-- a note about files git ignores names what the agent made that can't be in a patch.
+- a note about files git ignores names what the agent made or changed that can't be in a patch;
+- a note that `--setup` changed the same files means the patch has those changes too, such as a lock file's.
 
 You sign off on the change as if you wrote it.
 
@@ -71,7 +73,8 @@ You sign off on the change as if you wrote it.
 
 The copy has only what git would commit, so there is no virtual environment or `node_modules`. Either:
 - `--setup "uv sync --frozen"` installs them in the copy first. It runs outside the sandbox, with the network, and
-  executes whatever the project's install step does;
+  executes whatever the project's install step does. A server it starts is stopped when it ends, so start servers in
+  `--check` or say in the brief how to;
 - or `--allow-read /path/to/repo/.venv` lets the agent use an environment you already have. Say in the brief how to
   call it. If the project is installed in it as editable, imports would go to your checkout, so add
   `PYTHONPATH=src` (or the project's equivalent) to the command. Pass `--allow-read` again for anything else the code
@@ -90,8 +93,8 @@ The copy has only what git would commit, so there is no virtual environment or `
 | 1 | A bug in `offload` |
 
 A result with an `error` and also findings, a patch or an answer is unfinished work: use what is there, and don't
-count the job as done. After the agent stops, the tool gives its own reruns and the final check at least 5 minutes,
-beyond `--minutes` if need be.
+count the job as done. The agent never gets more than `--minutes`, but the tool gives its own reruns and checks at
+least 5 minutes after that if they need it.
 
 `offload doctor` checks the sandbox, the route, the key and the models. `offload jobs` lists recent jobs. Each job's
 folder (`job` in the result) keeps the prompts, the agent's full transcript and the logs for 14 days.
@@ -102,7 +105,8 @@ The agent can write only in its job folder, and read only that folder, the syste
 folder, your other repos, or any credentials. It can't signal other processes. The API key stays in the `offload`
 process, which relays the model requests. After the agent stops, nothing of its git repository is trusted or used.
 - **Linux** (Landlock and seccomp, kernel 6.12+): outgoing TCP is limited to ephemeral ports, so the agent's own test
-  servers work while SSH, HTTP(S) and services on fixed ports don't. UDP is blocked. Still open to it: a service on an
+  servers work while SSH, HTTP(S) and services on fixed ports don't. UDP and other kinds of network socket, such as a
+  robot's CAN bus, are blocked. Still open to it: a service on an
   ephemeral port, shared memory in `/dev/shm`, a local service that listens on a unix socket (a database, Docker), and
   the permissions and dates (not the contents) of files you own.
 - **macOS** (`sandbox-exec`): no host but this machine is reachable, but every local port is. A process that detaches
@@ -110,9 +114,9 @@ process, which relays the model requests. After the agent stops, nothing of its 
 
 It guards against a model's mistakes. It isn't built to hold hostile code, so don't point it at a repo you don't trust.
 
-Untracked files that look like secrets (`.env`, keys, tokens) or are over 5 MB are left out of the copy, and a note
-names them. Secrets committed to git are not left out: whatever git tracks can be sent to the API. Submodules are empty
-and Git LFS files are pointers.
+New files that look like secrets (`.env`, keys, tokens) or are over 5 MB are left out of the copy, and a note names
+them. Secrets committed to git are not left out: whatever is in the repo's history can be sent to the API. Submodules
+are empty and Git LFS files are pointers.
 
 ## Set it up (once per machine)
 

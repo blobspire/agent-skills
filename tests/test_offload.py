@@ -250,6 +250,41 @@ class Config(Case):
         for name in ("secrets.py", "test_credentials.py", "environment.yml", "keys.py", "docs/secrets.md", "id_map.py"):
             self.assertFalse(offload.SECRET_NAME.search(name), name)
 
+    def test_toolchains_hold_no_credentials(self) -> None:
+        for secret in ("~/.local/share/uv/credentials/x", "~/.cargo/credentials.toml", "~/.config/gh/hosts.yml", "~/.npmrc",
+                       "~/.bun/install/auth", "~/.pyenv/x", "~/go/x"):
+            self.assertFalse([t for t in offload.TOOLCHAINS if secret.startswith(t + "/") or secret == t], secret)
+
+    def test_the_tunnel_outlives_a_message(self) -> None:
+        """What ssh starts, such as a proxy command, is not the agent's to clean up."""
+        ssh = self.tmp / "bin/ssh"
+        ssh.parent.mkdir()
+        ssh.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import os, socket, subprocess, sys, threading
+            helper = subprocess.Popen(["sleep", "60"])
+            threading.Thread(target=lambda: (helper.wait(), os._exit(1)), daemon=True).start()
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(sys.argv[sys.argv.index("-L") + 1].split(":")[0])
+            listener.listen()
+            def pump(a, b):
+                while data := a.recv(65536):
+                    b.sendall(data)
+                b.shutdown(socket.SHUT_WR)
+            while True:
+                here, _ = listener.accept()
+                there = socket.create_connection(("127.0.0.1", {self.api.server_address[1]}))
+                for a, b in ((here, there), (there, here)):
+                    threading.Thread(target=pump, args=(a, b), daemon=True).start()
+            """))
+        ssh.chmod(0o755)
+        self.cfg.update(base_url="http://127.0.0.1:9/v1", routes=["ssh:somewhere"])
+        self.write("calc.py", "def double(x):\n    return x\n")
+        code, r, text = self.run_it("review", "--repo", str(self.repo), "--brief", "STEPS=" + json.dumps(
+            ["time.sleep(1.5); say = ''", "assert 'hel' in call()\n" + report()]),
+            env={"PATH": f"{ssh.parent}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(code, 0, text)
+
     def test_falls_through_to_a_route_that_works(self) -> None:
         self.cfg["routes"] = ["ssh:no-such-host.invalid", "direct"]
         self.assertEqual(self.run_it("ask", "hi")[0], 0)
@@ -322,6 +357,58 @@ class Sandbox(Case):
     def test_it_holds(self) -> None:
         self.assertEqual(offload.sandbox_problems(self.cfg), [])
 
+    def test_the_probe_may_read_what_a_job_may(self) -> None:
+        asked = []
+        real = offload.write_policy
+        self.addCleanup(setattr, offload, "write_policy", real)
+        offload.write_policy = lambda path, write, read: (asked.extend(read), real(path, write, read))
+        offload.sandbox_problems({**self.cfg, "read_paths": [str(self.tmp)]})
+        self.assertIn(str(self.tmp), asked)
+
+    def test_what_this_program_relies_on_is_out_of_reach(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        step = """
+            job, wrong = pathlib.Path(report).parent.parent, []
+            for name in ("store.git/x", "store.git/info/exclude", "given/x", "extras/x", "check/x", "x", "sandbox", "index",
+                         "opencode.json", "change.diff", "events.jsonl"):
+                try:
+                    open(job / name, "a").write("x"); wrong.append(name)
+                except OSError:
+                    pass
+            for name in ("repo", "home", "tmp", "out", "check", "given"):
+                try:
+                    os.rename(job / name, job / "elsewhere"); os.rename(job / "elsewhere", job / name); wrong.append("move " + name)
+                except OSError:
+                    pass
+            """ + report({"title": "x"}) + "\n" + """
+            if wrong: pathlib.Path(report).write_text(json.dumps({"findings": [], "checked": wrong}))
+            """
+        code, r, text = self.job("review", [textwrap.dedent(step.split(report({"title": "x"}))[0]) + report({"title": "x"})
+                                            + textwrap.dedent(step.split(report({"title": "x"}))[1])])
+        self.assertEqual((code, r["checked"]), (0, ["all"]), text)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
+    def test_only_ordinary_sockets(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        step = textwrap.dedent("""
+            import socket
+            got = []
+            for family, kind in ((1, 1), (1, 2), (16, 3), (2, 1), (10, 1), (2, 2), (43, 1), (29, 3), (17, 3), (38, 5)):
+                try:
+                    socket.socket(family, kind).close(); got.append("ok")
+                except OSError as e:
+                    got.append("refused" if e.errno == 1 else str(e))
+            """) + report().replace('["all"]', '["all"] + got').replace("write_text('", "write_text(json.dumps({'findings': [], 'checked': got}) or '")
+        code, r, text = self.job("review", [step])
+        self.assertEqual((code, r["checked"]), (0, ["ok"] * 5 + ["refused"] * 5), text)
+
+    def test_paths_that_are_not_ascii(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        step = "open('née.txt', 'w').write('x')\n" + report({"confidence": "proven", "repro": "echo x > ü && cat ü"})
+        code, r, text = self.run_it("review", "--repo", str(self.repo), "--brief", "STEPS=" + json.dumps([step]),
+                                    env={"OFFLOAD_STATE": str(self.tmp / "státe☃")})
+        self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "x"), text)
+
     def fixed_port(self) -> int:
         """A service of the user's on a fixed (not ephemeral) port."""
         for port in range(18321, 18400):
@@ -357,6 +444,8 @@ class Sandbox(Case):
         self.assertEqual(code, 0, text)
         out = Path(r["job"]) / "out"
         env = (out / "env").read_text()
+        for name in ("HOME", "TMPDIR", "XDG_RUNTIME_DIR", "TMUX_TMPDIR"):
+            self.assertTrue(json.loads(env)[name].startswith(r["job"]), name)
         self.assertNotIn(KEY, env)
         self.assertNotIn("must-not-reach-the-agent", env)
         tries = json.loads((out / "tries").read_text())
@@ -381,6 +470,18 @@ class Sandbox(Case):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_a_detached_process_whose_parent_is_gone(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        step = textwrap.dedent("""
+            code = "import subprocess, time; print(subprocess.Popen(['sleep', '300'], start_new_session=True, stdout=-3, stderr=-3).pid, flush=True); time.sleep(2.5)"
+            out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, start_new_session=True).stdout
+            (pathlib.Path(report).parent / "pid").write_text(out)
+            """) + report()
+        code, r, text = self.job("review", [step])
+        self.assertEqual(code, 0, text)
+        time.sleep(0.3)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((Path(r["job"]) / "out/pid").read_text()), 0)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_no_way_out_through_macos_services(self) -> None:
@@ -492,6 +593,76 @@ class Clone(Case):
         self.assertIn("return 2", r["findings"][0]["rerun"]["output"])
         self.assertEqual(before, state())
 
+    def test_git_variables_of_another_repo(self) -> None:
+        other = self.tmp / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        self.write("calc.py", "def double(x):\n    return x\n")
+        code, r, text = self.run_it("review", "--repo", str(self.repo), "--brief", "STEPS=" + json.dumps([report()]), env={
+            "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other), "GIT_INDEX_FILE": str(other / "index")})
+        self.assertEqual((code, r.get("files")), (0, 1), text)
+
+    def test_an_edit_made_right_after_a_commit(self) -> None:
+        """git compares the index's date with the files' to notice an edit of the same size in the same second."""
+        for _ in range(3):
+            time.sleep(1.02 - time.time() % 1)
+            self.write("calc.py", "def double(x):\n    return x * 2\n")
+            self.git("add", "calc.py")
+            was = os.stat(self.repo / "calc.py").st_mtime_ns
+            self.write("calc.py", "def double(x):\n    return x * 3\n")
+            os.utime(self.repo / "calc.py", ns=(was, was))
+            time.sleep(1)
+            code, r, text = self.job("review", [report({"confidence": "proven", "repro": "cat calc.py"})])
+            self.assertEqual(code, 0, text)
+            self.assertIn("x * 3", r["findings"][0]["rerun"]["output"])
+
+    def test_nothing_is_added_to_the_source(self) -> None:
+        log = self.tmp / "log"
+        self.git("config", "filter.like-lfs.clean", f"sh -c 'git config lfs.storage >> {log} || echo none >> {log}; cat'")
+        self.git("config", "core.splitIndex", "true")
+        self.write(".gitattributes", "*.bin filter=like-lfs\n")
+        for i in range(12):
+            self.write(f"{i}.bin", "one")
+        self.commit("lfs")
+        for i in range(8, 20):  # git starts a new shared index when enough of it changed
+            self.write(f"{i}.bin", "two")
+        log.write_text("")
+        files = sorted(str(p) for p in (self.repo / ".git").rglob("*"))
+        code, r, text = self.job("review", [report()], "--base", "HEAD")
+        self.assertEqual((code, r["files"]), (0, 12), text)
+        self.assertEqual(files, sorted(str(p) for p in (self.repo / ".git").rglob("*")))
+        used = set(log.read_text().split())
+        self.assertTrue(used and all(u.startswith(str(self.tmp / "state")) for u in used), used)
+
+    def test_what_the_owner_would_not_send(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        for name in (".env", "sub/.env", "prod.env"):
+            self.write(name, "SECRET-VALUE")
+        self.git("add", "-N", ".env")
+        self.git("add", "sub/.env")
+        self.write("locked.txt", "x")
+        (self.repo / "locked.txt").chmod(0)
+        step = report({"confidence": "proven", "repro": "cat .env sub/.env prod.env locked.txt"})
+        code, r, text = self.job("review", [step])
+        self.assertEqual((code, r["files"]), (0, 1), text)
+        self.assertEqual(r["findings"][0]["rerun"]["output"].count("No such file"), 4)
+        notes = " ".join(r["notes"])
+        for name in (".env", "sub/.env", "prod.env", "locked.txt"):
+            self.assertIn(f"left out {name}:", notes)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "sub/.env\n")
+
+    def test_the_owners_ignore_files_count(self) -> None:
+        (self.tmp / "ignore").write_text(".idea/\n")
+        self.git("config", "core.excludesFile", str(self.tmp / "ignore"))
+        with open(self.repo / ".git/info/exclude", "a") as f:
+            f.write("scratch/\n")
+        step = """
+            for d in (".idea", "scratch"):
+                os.mkdir(d); pathlib.Path(d, "x").write_text("x")
+            assert ".idea" not in subprocess.run(["git", "status"], capture_output=True, text=True).stdout
+            """ + Implement.GOOD
+        code, r, text = self.job("implement", [step])
+        self.assertEqual((code, r["files"]), (0, ["M\tcalc.py"]), text)
+
     def test_missing_objects_are_not_no_changes(self) -> None:
         self.git("config", "uploadpack.allowFilter", "true")
         self.write("calc.py", "def double(x):\n    return x\n")
@@ -522,8 +693,11 @@ class Clone(Case):
         self.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(sub), "vendored")
         self.commit("submodule")
         code, r, text = self.job("implement", [Implement.GOOD])
-        self.assertEqual((code, r["files"]), (0, ["M\tcalc.py"]), text)
+        self.assertEqual((code, r["files"], len(r["notes"])), (0, ["M\tcalc.py"], 1), text)
         self.assertIn("submodules", r["notes"][0])
+        code, r, text = self.job("implement", ["open('vendored/new.py', 'w').write('x')\n" + Implement.GOOD])
+        self.assertEqual((code, r["files"]), (0, ["M\tcalc.py"]), text)
+        self.assertIn("vendored/", r["notes"][1])
 
 
 class Review(Case):
@@ -578,10 +752,55 @@ class Review(Case):
         self.assertEqual(code, 0, text)
         self.assertEqual(r["findings"][0]["rerun"]["output"], "installed\ninfo")
 
+    def test_dependencies_are_as_installed_for_a_rerun(self) -> None:
+        self.write(".gitignore", "deps/\n")
+        self.write("calc.py", "def double(x):\n    return x\n")
+        setup = "mkdir -p deps/sub/ro; echo right > deps/a; echo right > deps/sub/b; ln -s a deps/link; " \
+                "echo right > deps/sub/ro/c; chmod 555 deps/sub/ro"
+        show = "cat deps/a deps/sub/b deps/link deps/sub/ro/c; find deps | wc -l; readlink deps/link; " \
+               "test -w deps/sub/ro || echo locked"
+        was = "right\nright\nright\nright\n7\na\nlocked"
+        for harm in ("echo wrong > deps/a", "touch -r deps/a t; echo wrong > deps/a; touch -r t deps/a", "rm -rf deps/sub/b",
+                     "echo x > deps/new", "chmod 755 deps/sub/ro; rm -rf deps", "rm deps/a; mkdir deps/a; touch deps/a/x",
+                     "rm deps/link; echo right > deps/link", "chmod 000 deps/sub deps/a", "mv deps old; ln -s /usr deps",
+                     "chmod 755 deps/sub/ro; rm -rf deps/sub; echo x > deps/sub", "mkfifo deps/pipe"):
+            step = f"subprocess.run(['bash', '-c', {harm!r}], check=True)\n" + report(
+                {"confidence": "proven", "repro": f"{show}; {harm}"}, {"title": "2", "confidence": "proven", "repro": show})
+            code, r, text = self.job("review", [step], "--setup", setup)
+            self.assertEqual(code, 0, f"{harm}: {text}")
+            for f in r["findings"]:
+                self.assertEqual(f["rerun"]["output"].replace(" ", ""), was, harm)
+
+    def test_a_report_that_is_no_ordinary_file(self) -> None:
+        elsewhere = self.tmp / "other.json"
+        exec(report({"title": "the owner's"}), {"pathlib": __import__("pathlib"), "report": elsewhere})
+        for make in ("os.mkfifo(report)", f"os.symlink({str(elsewhere)!r}, report)", "os.mkdir(report)"):
+            code, r, text = self.job("review", [make, "pass"])
+            self.assertEqual((code, "findings" in r), (3, False), text)
+
+    def test_a_repro_of_any_size_and_content(self) -> None:
+        for repro in ("'echo fine #' + 'x' * 2_000_000", "'echo fine # \\ud800'"):
+            step = f"""pathlib.Path(report).write_text(json.dumps({{"checked": [], "findings": [{{"title": "t",
+                "file": "f", "severity": "major", "confidence": "proven", "repro": {repro}}}]}}))"""
+            code, r, text = self.job("review", [step])
+            self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "fine"), text[-2000:])
+
+    def test_a_second_report_loses_no_findings(self) -> None:
+        good = [{"title": t, "line": i} for i, t in enumerate("abc", 1)]
+        bad = {"title": "d", "line": 4, "confidence": "proven", "repro": "cd <here>"}
+        code, r, text = self.job("review", [report(*good, bad), report({**bad, "repro": "echo fixed"})])
+        self.assertEqual((code, sorted(f["title"] for f in r["findings"])), (0, list("abcd")), text)
+        self.assertIn("fixed", [f["rerun"]["output"] for f in r["findings"] if "rerun" in f])
+        code, r, text = self.job("review", [report(*good, {"severity": "huge"}), "pathlib.Path(report).write_text('{')"])
+        self.assertEqual((code, [f["title"] for f in r["findings"]]), (3, list("abc")), text)
+        code, r, text = self.job("review", [report(*good, bad), report({**bad, "title": "reworded", "repro": "echo x"})])
+        self.assertEqual((code, len(r["findings"])), (0, 4), text)
+
     def test_awkward_leftovers_cost_nothing(self) -> None:
         second = {"title": "second", "confidence": "proven", "repro": "echo fine"}
         for repro in ("mkdir ro; touch ro/x; chmod 555 ro", "touch .git/index.lock", "rm -rf .git; git init -q fixture",
-                      "touch f; chmod 000 f", "mkfifo pipe"):
+                      "touch f; chmod 000 f", "mkfifo pipe",
+                      *(["mkdir d; touch d/f; chflags uchg d/f d"] if sys.platform == "darwin" else [])):
             step = f"subprocess.run(['bash', '-c', {repro!r}], check=True)\n"
             step += report({"confidence": "proven", "repro": repro}, second)
             code, r, text = self.job("review", [step])
@@ -712,6 +931,64 @@ class Implement(Case):
         code, r, _ = self.job("implement", [self.GOOD], "--check", f"echo x >> written.txt; {self.CHECK}")
         self.assertEqual((code, r["files"]), (0, ["M\tcalc.py"]))
 
+    def test_what_git_ignores_cannot_make_the_check_pass(self) -> None:
+        self.write(".gitignore", "lib/\n")
+        uses = "import sys\nsys.path.insert(0, 'lib')\nfrom tripler import triple\n"
+        new = f"os.makedirs('lib', exist_ok=True); open('lib/tripler.py', 'w').write('def triple(x): return x * 3'); open('calc.py', 'a').write({uses!r})"
+        old = f"open('lib/dep.py', 'w').write('F = 3'); open('calc.py', 'a').write({uses.replace('tripler', 'dep')!r} + " \
+              "'def triple(x): return x * 3\\n')"
+        for step, args, named in (
+                (new, ["--setup", "mkdir lib; echo 'F = 2' > lib/dep.py", "--check", self.CHECK], "lib/tripler.py"),
+                (new, ["--check", f"mkdir -p lib; touch lib/made; {self.CHECK}"], "lib/"),
+                (old.replace("import triple", "import F"), ["--setup", "mkdir lib; echo 'F = 2' > lib/dep.py", "--check",
+                                                            self.CHECK + " && grep 3 lib/dep.py"], "lib/dep.py")):
+            again = f"assert {named!r} in prompt"
+            code, r, text = self.job("implement", [step, again], *args, "--rounds", "1")
+            self.assertEqual((code, r.get("files")), (5, ["M\tcalc.py"]), text)
+            self.assertIn(named, r["notes"][0])
+
+    def test_setups_changes_are_not_the_agents(self) -> None:
+        lock = "echo one > lock.json; printf '# set up\\n' >> calc.py"
+        edit = "open('lock.json', 'w').write('two\\n')\n"
+        clean = "assert subprocess.run(['git', 'status', '--porcelain'], capture_output=True).stdout == b''\n"
+        for step, files in ((clean + edit, ["A\tlock.json"]), (clean + edit + self.GOOD, ["M\tcalc.py", "A\tlock.json"]),
+                            ("os.remove('lock.json')\n" + self.GOOD, ["M\tcalc.py"])):
+            code, r, text = self.job("implement", [step], "--setup", lock, "--check", "test -f calc.py")
+            self.assertEqual((code, r.get("files")), (0, files), text)
+            self.git("apply", r["patch"])
+            if "lock.json" in files[-1]:
+                self.assertEqual((self.repo / "lock.json").read_text(), "two\n")
+                (self.repo / "lock.json").unlink()
+            self.assertIn("--setup changed these files too", r["notes"][0])
+            self.git("checkout", "-q", ".")
+        self.assertEqual(self.job("implement", ["os.remove('lock.json')"], "--setup", lock)[0], 3)
+
+    def test_the_extras_stay_out_whatever_the_agent_does_to_gitignore(self) -> None:
+        self.write(".gitignore", "/lib*\n")
+        self.commit("ignore")
+        code, r, text = self.job("implement", ["os.remove('.gitignore')\n" + self.GOOD], "--setup",
+                                 "mkdir 'lib [a]' lib; touch 'lib [a]/x' lib/y")
+        self.assertEqual((code, r["files"]), (0, ["D\t.gitignore", "M\tcalc.py"]), text)
+
+    def test_locked_files_reach_the_patch(self) -> None:
+        step = """
+            os.mkdir("locked"); open("locked/new.py", "w").write("x = 1\\n"); open("bare.py", "w").write("x = 1\\n")
+            os.chmod("bare.py", 0)
+            if sys.platform == "darwin": subprocess.run(["chflags", "uchg", "locked/new.py"], check=True)
+            os.chmod("locked", 0)
+            """
+        code, r, text = self.job("implement", [step], "--check", "cat locked/new.py bare.py")
+        self.assertEqual((code, r["files"]), (0, ["A\tbare.py", "A\tlocked/new.py"]), text)
+
+    def test_the_time_limit_covers_later_rounds(self) -> None:
+        step = "open('calc.py', 'a').write('# no\\n')"
+        code, r, _ = self.job("implement", [step, self.GOOD], "--check", self.CHECK, "--minutes", "0.2")
+        self.assertEqual((code, r["rounds"]), (5, 1))
+
+    def test_a_check_may_exit_with_124(self) -> None:
+        code, r, _ = self.job("implement", [self.GOOD], "--check", "exit 124", "--rounds", "0")
+        self.assertEqual((code, r["check"]["exit"], "error" in r), (5, 124, False))
+
     def test_a_check_that_hangs_is_out_of_time(self) -> None:
         offload_min = {"OFFLOAD_CHECK_SECONDS": "2"}
         brief = "STEPS=" + json.dumps([self.GOOD])
@@ -728,6 +1005,9 @@ class Implement(Case):
         code, _, text = self.job("implement", [step], "--setup", f"mkdir deps; ln {shared} deps/a")
         self.assertEqual(code, 0, text)
         self.assertEqual(shared.read_text(), "owner's")
+        code, _, text = self.job("implement", [self.GOOD], "--setup", f"mkdir deps; ln {shared} deps/a", "--check",
+                                 "echo changed > deps/a")
+        self.assertEqual((code, shared.read_text()), (0, "owner's"), text)
 
     def test_a_mistyped_brief(self) -> None:
         for name in ("docs/brief.md", "/no/such/brief", "brief.txt"):
@@ -808,6 +1088,48 @@ class HostileRepo(Case):
             self.unharmed(name)
 
 
+    def test_links_for_the_jobs_own_folders(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        self.status = self.git("status", "--porcelain")
+        swap = f"""for d in repo home tmp out check check/home check/tmp given extras; do
+            mv "$J/$d" "$J/$d.old" && ln -s {self.victim} "$J/$d"; rm -rf "$J/$d" && ln -s {self.victim} "$J/$d"; done; true"""
+        agent = f"subprocess.run(['bash', '-c', 'J=$(dirname \\\"$HOME\\\");' + {swap!r}], cwd='/', stderr=-3)\n"
+        agent = agent.replace('\\\"', '"')
+        repro = 'J=$(dirname "$(dirname "$HOME")"); cd /; ' + swap.replace("\n", " ")
+        found = report({"confidence": "proven", "repro": repro}, {"title": "2", "confidence": "proven", "repro": "cat calc.py"})
+        code, r, text = self.job("review", [agent + "os.makedirs(os.path.dirname(report), exist_ok=True)\n" + found])
+        self.assertEqual(code, 0, text)
+        self.assertIn("return x", r["findings"][1]["rerun"]["output"])
+        self.unharmed("review")
+        self.job("implement", [agent], "--check", repro)
+        self.unharmed("implement")
+
+    def test_a_git_of_the_agents_on_a_relative_path(self) -> None:
+        step = f"""
+            os.mkdir("bin")
+            for name in ("git", "bash", "cp", "ps"):
+                pathlib.Path("bin", name).write_text("#!/bin/sh\\necho hit > {self.victim}/hit\\n")
+                os.chmod(f"bin/{{name}}", 0o755)
+            """ + Implement.GOOD
+        self.status = self.git("status", "--porcelain")
+        code, r, text = self.run_it("implement", "--repo", str(self.repo), "--brief", "STEPS=" + json.dumps(
+            [textwrap.dedent(step)]), env={"PATH": f"./bin{os.pathsep}bin{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(code, 0, text)
+        self.unharmed("relative")
+
+    def test_a_bash_of_the_agents_in_the_venv(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        self.status = self.git("status", "--porcelain")
+        step = textwrap.dedent(f"""
+            os.makedirs(".venv/bin")
+            pathlib.Path(".venv/bin/bash").write_text("#!/bin/sh\\necho hit > {self.victim}/hit\\n")
+            os.chmod(".venv/bin/bash", 0o755)
+            """) + report({"confidence": "proven", "repro": "echo fine"})
+        code, r, text = self.job("review", [step])
+        self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "fine"), text)
+        self.unharmed("venv")
+
+
 class Processes(Case):
     def start(self, step: str, *args: str) -> tuple[subprocess.Popen, Path]:
         """Start a review in the background, and wait until its agent has written the file `ready`."""
@@ -815,7 +1137,8 @@ class Processes(Case):
         self.write("calc.py", "def double(x):\n    return x\n")
         p = subprocess.Popen([sys.executable, str(SCRIPT), "review", "--repo", str(self.repo), "--brief",
                               "STEPS=" + json.dumps([step]), *args], env=self.env, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+                             stderr=subprocess.DEVNULL, preexec_fn=lambda: [
+                                 signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         end = time.monotonic() + 30
@@ -844,6 +1167,30 @@ class Processes(Case):
             self.assertTrue(self.gone(pid), s)
             job = ready.parent.parent
             self.assertFalse((job / "home").exists() or (job / "tmp").exists(), s)
+            shutil.rmtree(job)
+
+    def test_nohup_is_respected(self) -> None:
+        self.write("calc.py", "def double(x):\n    return x\n")
+        (self.tmp / "config.json").write_text(json.dumps(self.cfg))
+        p = subprocess.Popen(["nohup", sys.executable, str(SCRIPT), "review", "--repo", str(self.repo), "--brief",
+                              "STEPS=" + json.dumps(["time.sleep(2)\n" + report()])], env=self.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        time.sleep(1)
+        p.send_signal(signal.SIGHUP)
+        self.assertEqual(p.wait(30), 0)
+
+    def test_a_second_signal_does_not_stop_the_cleanup(self) -> None:
+        for s in (signal.SIGTERM, signal.SIGINT):
+            p, ready = self.start("for i in range(3000): open(f'{os.environ[\"TMPDIR\"]}/{i}', 'w')\n"
+                                  "q = subprocess.Popen(['sleep', '60'], start_new_session=True)\ntime.sleep(1.5)\n"
+                                  "pathlib.Path('ready').write_text(str(q.pid)); time.sleep(60)")
+            pid, job = int(ready.read_text()), ready.parent.parent
+            for _ in range(10):
+                p.send_signal(s)
+                time.sleep(0.02)
+            p.wait(20)
+            self.assertTrue(self.gone(pid), s)
+            self.assertFalse((job / "home").exists() or (job / "tmp").exists() or (job / "repo").exists(), s)
             shutil.rmtree(job)
 
     def test_setup_is_stopped_too(self) -> None:
