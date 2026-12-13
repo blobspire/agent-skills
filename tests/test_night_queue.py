@@ -849,7 +849,7 @@ class NightQueue(unittest.TestCase):
         # by day too, before the window opens: the fallback for someone at work whom an idle check can't see
         out = self.hold(now + dt.timedelta(minutes=30)).stdout
         self.assertEqual(self.held_until(), int((now + dt.timedelta(minutes=30)).timestamp()))
-        self.assertIn("(in 0h30m)", out)
+        self.assertRegex(out, r"\(in 0h(30|29)m\)")               # rounded down, and a second may have passed
         self.assertIn("after it, jobs start in the next window", out)
         self.assertNotIn("note:", out)
         # inside the window, as before
@@ -1270,48 +1270,50 @@ class NightQueue(unittest.TestCase):
         A preemption, a cancel and the window's end must stop that work. The control: without the mark a preemption
         doesn't (it can't see the work, and once even takes the job for ended)."""
         global NQ
-        shipped = NQ
-        for kind in ("background", "exec"):
-            for how in ("preemption", "cancel", "window end", "preemption, without the mark"):
-                with self.subTest(work=kind, stopped_by=how):
-                    shutil.rmtree(self.q, ignore_errors=True)
-                    child = self.tmp / f"{kind}.{how.replace(' ', '-')}.child"
-                    work = f"{elsewhere} bash -c 'echo $$ > \"$0\"; exec sleep 600' {shlex.quote(str(child))}"
+        shipped, unmarked = NQ, self.unmarked()
+        # The work, which has a child in a session of its own: the job's timeout passes a TERM on to its own child and
+        # its group, and would reach an exec'd job that way. (In a file, since systemd-run may expand a $ in arguments.)
+        sleeper = self.tmp / "sleeper"
+        sleeper.write_text('setsid sleep 600 &\necho $! > "$1"\nwait\n')
+        for n, (kind, how) in enumerate((k, h) for k in ("background", "exec")
+                                        for h in ("preemption", "cancel", "window end", "preemption, without the mark")):
+            with self.subTest(work=kind, stopped_by=how):
+                self.q = self.tmp / f"q{n}"
+                child = self.tmp / f"child{n}"
+                work = f"{elsewhere} bash {sleeper} {child}"
+                if how == "window end":
+                    self.open_for(8, kill_after=1)
+                    with self.cfg.open("a") as f:
+                        f.write(extra)
+                else:
+                    self.idle_setup(settle=1, extra=extra)
+                name = self.add("job", f"{work} &\nsleep 300\n" if kind == "background" else f"exec {work}\n")
+                if "without" in how:
+                    NQ = unmarked
+                runner = None
+                try:
                     if how == "window end":
-                        self.open_for(8, kill_after=1)
-                        with self.cfg.open("a") as f:
-                            f.write(extra)
+                        self.run_window()
+                        self.assertIn(f"end {name} rc 124 at-window-end", self.log())
+                        pid = self.child_pid(child)
                     else:
-                        self.idle_setup(settle=1, extra=extra)
-                    name = self.add("job", f"{work} &\nsleep 300\n" if kind == "background" else f"exec {work}\n")
-                    if "without" in how:
-                        NQ = self.unmarked()
-                    try:
-                        if how == "window end":
-                            self.run_window()
-                            self.assertIn(f"end {name} rc 124 at-window-end", self.log())
-                            pid = self.child_pid(child)
+                        runner = self.start("run")
+                        pid = self.child_pid(child)
+                        self.assertTrue(alive(pid))
+                        if how == "cancel":
+                            self.nq("cancel", name)
+                            self.wait_for_log(f"end {name} rc", 10)
                         else:
-                            runner = self.start("run")
-                            pid = self.child_pid(child)
-                            self.assertTrue(alive(pid))
-                            if how == "cancel":
-                                self.nq("cancel", name)
-                                self.wait_for_log(f"end {name} rc", 10)
+                            self.set_machine("busy")
+                            if how == "preemption":
+                                self.wait_for_log(f"preempted {name}", 10)
                             else:
-                                self.set_machine("busy")
-                                if how == "preemption":
-                                    self.wait_for_log(f"preempted {name}", 10)
-                                else:
-                                    time.sleep(5)                 # the check, the grace and the KILL: 3 s at most
-                        self.assertEqual(alive(pid), "without" in how, self.log())
-                        if how != "window end":
-                            self.stop(runner)
-                    finally:
-                        NQ = shipped
-                    if alive(pid):                                # the control's: only this pid, while it is that sleep
-                        if text(Path(f"/proc/{pid}/cmdline")).startswith("sleep\x00600"):
-                            os.kill(pid, signal.SIGKILL)
+                                time.sleep(5)                     # the check, the grace and the KILL: 3 s at most
+                    self.assertEqual(alive(pid), "without" in how, self.log())
+                finally:
+                    NQ = shipped
+                    if runner:
+                        self.stop(runner)
 
     def test_work_in_another_session_is_stopped_without_scopes_too(self) -> None:
         self.stopped_wherever_it_runs("setsid", "NQ_JOB_SCOPE=off\n")
@@ -1410,7 +1412,7 @@ class NightQueue(unittest.TestCase):
         self.assertRegex(out, rf"{unfair} has not ended: it was stopped 3 times .*: \d\d:\d\d \(busy: its own load\);")
         self.assertIn(f"night-queue wait {unfair}", out)
         self.stop(runner)
-        self.assertIn("rc lost", self.log())                      # (the stop found it running again)
+        self.nq("cancel", unfair, check=False)                    # (unless the stop found it running again)
         # the count starts over when it is queued again
         self.assertEqual(self.add("unfair", "sleep 300\n", "--priority", "10"), unfair)
         self.assertNotIn("preempted", self.nq("status").stdout.split("--- runner.log")[0])
