@@ -47,8 +47,12 @@ again on a clean copy of the change. Read `rerun`, not the agent's account of it
 - it has an `error`: the repro couldn't be run, and the error says why;
 - there is none: the agent only read the code, so reproduce it yourself before you act.
 
-`not_checked` is what the reviewer couldn't exercise. Cover it yourself or say it wasn't covered. An empty list of
-findings from one weaker reviewer is not proof that a change is safe to ship.
+`not_checked` is what the reviewer couldn't exercise. Cover it yourself or say it wasn't covered.
+
+Use it as an extra reviewer, not the only one. Two open models were replayed on five pull requests whose bugs were
+already known, at 10 to 35 minutes a review. Together they found some of the serious ones and one real bug that nobody
+had found, but they missed most of the bugs that had blocked those pull requests, and one model returned no findings on
+two of them. So an empty list doesn't show that a change is safe to ship.
 
 ## Implement
 
@@ -70,7 +74,8 @@ The copy has only what git would commit, so there is no virtual environment or `
   executes whatever the project's install step does;
 - or `--allow-read /path/to/repo/.venv` lets the agent use an environment you already have. Say in the brief how to
   call it. If the project is installed in it as editable, imports would go to your checkout, so add
-  `PYTHONPATH=src` (or the project's equivalent) to the command.
+  `PYTHONPATH=src` (or the project's equivalent) to the command. Pass `--allow-read` again for anything else the code
+  needs, such as a sibling repo it imports; without it, the agent can only list those parts under `not_checked`.
 
 ## Exit codes
 
@@ -141,9 +146,8 @@ Ask the owner first: which API, which models, and which repos may be sent there.
 - `read_paths` (optional): more folders every agent may read, such as a toolchain in an unusual place.
 
 Then run `offload setup`. It downloads OpenCode (about 120 MB, a pinned version with its checksum verified) and runs
-`doctor`, which tries to break out of the sandbox and must report that it holds.
-
-The command prints where it fails. An older kernel, or a machine that forbids Landlock, can't run agent jobs.
+`doctor`, which tries to break out of the sandbox and must report that it holds. A machine where it doesn't hold, such
+as one with an older kernel, can't run agent jobs, only `ask` without `--repo`.
 
 Before relying on a model, replay a few past changes whose bugs you already know (`--base` the parent, `--head` the
 commit before the fixes), and see what it finds and what it makes up.
