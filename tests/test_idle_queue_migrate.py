@@ -110,6 +110,12 @@ PATH=${PATH#"$SHIM_DIR:"}; exec "${0##*/}" "$@"
 SHIMMED = ("mv", "ln", "cp", "rm", "mkdir", "touch", "chmod", "systemctl", "python3")
 
 
+def program(path: Path, text: str) -> None:
+    """Write an executable, from a process of its own: were it open for writing here when another thread forks, that
+    child would hold it open a moment longer, and running it would fail with "Text file busy"."""
+    subprocess.run(["install", "-m", "755", "/dev/stdin", str(path)], input=text, text=True, check=True)
+
+
 def old_script(version: str) -> str:
     if OLD_COPY:
         return Path(OLD_COPY).read_text()
@@ -131,8 +137,7 @@ class Machine:
         self.home, self.fake, self.bin = self.tmp / "home", self.tmp / "manager", self.tmp / "fakebin"
         for d in (self.home, self.fake, self.bin, self.tmp / "jobs"):
             d.mkdir()
-        (self.bin / "systemctl").write_text(SYSTEMCTL)
-        (self.bin / "systemctl").chmod(0o755)
+        program(self.bin / "systemctl", SYSTEMCTL)
         self.env = {**base.clean_env(), "HOME": str(self.home), "FAKE_MANAGER": str(self.fake),
                     "PATH": f"{self.bin}:{self.home}/.local/bin:{os.environ['PATH']}",
                     # (nothing here may reach the real service manager, whatever the script does)
@@ -151,8 +156,7 @@ class Machine:
         if hasty:     # for the tests that migrate a hundred times: its runner gives up on the lock after 2 s, not 10
             assert self.released.count("flock -w 10 9") == 1
             self.released = self.released.replace("flock -w 10 9", "flock -w 2 9")
-        src.write_text(self.released)
-        src.chmod(0o755)
+        program(src, self.released)
         now = time.localtime()
         hours = [(now.tm_hour + h) % 24 for h in ((-1, 2) if window else (2, 3))]
         args = ["install", "--start", f"{hours[0]:02d}:00", "--stop", f"{hours[1]:02d}:30", "--dir", str(self.old),
@@ -365,11 +369,9 @@ class Migrate(unittest.TestCase):
 
                 real = {x: shutil.which(x, path=m.env["PATH"]) for x in ("mv", "python3")}
                 if how != "as it is":
-                    (m.bin / "mv").write_text('#!/bin/bash\n[ "$1" != --exchange ] || exit 1\n' f'exec {real["mv"]} "$@"\n')
-                    (m.bin / "mv").chmod(0o755)
+                    program(m.bin / "mv", '#!/bin/bash\n[ "$1" != --exchange ] || exit 1\n' f'exec {real["mv"]} "$@"\n')
                 if how == "without any":
-                    (m.bin / "python3").write_text(f'#!/bin/bash\n[ "$1" != -I ] || exit 1\nexec {real["python3"]} "$@"\n')
-                    (m.bin / "python3").chmod(0o755)
+                    program(m.bin / "python3", f'#!/bin/bash\n[ "$1" != -I ] || exit 1\nexec {real["python3"]} "$@"\n')
                 waiter = m.start(m.cmd, "wait", name)
                 watcher = threading.Thread(target=watch)
                 watcher.start()
@@ -394,8 +396,7 @@ class Migrate(unittest.TestCase):
         d = m.tmp / f"shim{kill_at}-{time.time_ns()}"
         d.mkdir()
         for x in SHIMMED:
-            (d / x).write_text(SHIM)
-            (d / x).chmod(0o755)
+            program(d / x, SHIM)
         return {"PATH": f"{d}:{m.env['PATH']}", "SHIM_DIR": str(d), "KILL_AT": str(kill_at)}
 
     def cut_short(self, kill_at: int, then: str) -> str:
@@ -757,8 +758,7 @@ class RealManager(unittest.TestCase):
             self.assertNotRegex(code, r"(night|idle)-queue\.(service|timer)")   # (no unit named but through those lines)
             self.src[name] = self.tmp / "src" / name
             self.src[name].parent.mkdir(exist_ok=True)
-            self.src[name].write_text(code)
-            self.src[name].chmod(0o755)
+            program(self.src[name], code)
 
     def systemctl(self, *args: str) -> str:
         return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60).stdout.strip()
