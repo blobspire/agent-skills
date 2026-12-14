@@ -94,6 +94,8 @@ It runs jobs by day too, whenever the machine is idle, so its old name was misle
 - [agent-sync](https://github.com/blobspire/agent-sync) keeps a Claude Code setup (skills, settings, notes) in sync
   across computers.
 - [docket](https://github.com/blobspire/docket) gives you one queue for everything your agents need from you.
+- [rc](https://github.com/blobspire/rc) starts Claude Code and Codex Remote Control sessions on your other computers and
+  reconnects them, including after you switch a computer to another Claude account. It comes with its own skill.
 
 ## Contributing
 
