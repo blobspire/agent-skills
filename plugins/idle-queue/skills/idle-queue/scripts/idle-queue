@@ -43,7 +43,8 @@ OLD_UNIT="night-queue"
 PROG=idle-queue SHOWN_UNIT=$UNIT DEADLINE_VAR=IDLE_QUEUE_DEADLINE MODE_VAR=IDLE_QUEUE_MODE
 if [ "${0##*/}" = night-queue ]; then
   PROG=night-queue SHOWN_UNIT=$OLD_UNIT DEADLINE_VAR=NIGHT_END MODE_VAR=NIGHT_QUEUE_MODE
-  echo "night-queue is now called idle-queue: use 'idle-queue${1:+ $1}' from now on (the old name still works)" >&2
+  # (from a process of its own: stderr may be closed, full or a pipe nobody reads, and that must not change the result)
+  ( exec 3>&2 2>/dev/null; echo "night-queue is now called idle-queue: use 'idle-queue${1:+ $1}' from now on (the old name still works)" >&3 ) || true
 fi
 # from_env <NAME> [<default>]: $IDLE_QUEUE_<NAME>, or the same setting under its old name, $NIGHT_QUEUE_<NAME>. The old
 # command looks at the old one first, as its callers expect.
@@ -55,13 +56,18 @@ from_env() {
 }
 # both <NAME=value>...: export each as IDLE_QUEUE_<NAME>, and as NIGHT_QUEUE_<NAME> for what was written for the old name
 both() { local kv; for kv; do export "IDLE_QUEUE_$kv" "NIGHT_QUEUE_$kv"; done; }
-CONFIG=$(from_env CONFIG "${XDG_CONFIG_HOME:-$HOME/.config}/idle-queue/config")
-case $CONFIG in */idle-queue/config | */night-queue/config)
-  _v=${CONFIG%/*-queue/config}
-  CONFIG=$_v/idle-queue/config
-  # an install that wasn't migrated yet, or only halfway: its own settings still count, so both names use one queue
-  if [ -f "$_v/night-queue/config" ] && [ ! "$_v/night-queue/config" -ef "$CONFIG" ]; then CONFIG=$_v/night-queue/config; fi ;;
-esac
+# find_config: set CONFIG, the settings file
+find_config() {
+  local base
+  CONFIG=$(from_env CONFIG "${XDG_CONFIG_HOME:-$HOME/.config}/idle-queue/config")
+  case $CONFIG in */idle-queue/config | */night-queue/config)
+    base=${CONFIG%/*-queue/config}
+    CONFIG=$base/idle-queue/config
+    # an install that wasn't migrated yet, or only halfway: its own settings still count, so both names use one queue
+    if [ -f "$base/night-queue/config" ] && [ ! "$base/night-queue/config" -ef "$CONFIG" ]; then CONFIG=$base/night-queue/config; fi ;;
+  esac
+}
+find_config
 SYSTEMD_DIR=$(from_env SYSTEMD_DIR "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user")
 BIN_DIR=$(from_env BIN_DIR "$HOME/.local/bin")
 TIMER_UNIT=$UNIT
@@ -98,9 +104,24 @@ NQ_MAX_RUNTIME_S=14400  # a job started outside the window stops after this, unl
 NQ_PREEMPT_KILL_AFTER_S=20  # after TERM, a job stopped because someone needs the machine gets this long before KILL
 NQ_IDLE_LOG_S=300    # the idle check's changes of result are logged at most this often (status always shows it)
 NQ_JOB_SCOPE=auto    # auto: each job runs in its own transient systemd scope when it can; off: by process group only
+# The file can be gone since it was looked up (someone moves or restores it): look again. A runner that was given a
+# settings file, as the units do, waits for it a little and then gives up. It never goes by the defaults instead: they
+# are another queue, in another folder, with no idle check.
+_named=""
+if [ "${1:-}" = run ]; then _named=$(from_env CONFIG); fi
+for _v in 1 2 3 4 5; do
+  if [ -f "$CONFIG" ]; then break; fi
+  if [ "$_v" -gt 1 ]; then sleep 0.5; fi
+  find_config
+  if [ -z "$_named" ]; then break; fi
+  START_SIG=$(self_sig)
+done
 if [ -f "$CONFIG" ]; then
   # shellcheck disable=SC1090
   . "$CONFIG"
+elif [ -n "$_named" ]; then
+  echo "idle-queue: run: the settings file $_named is gone, and a runner doesn't go by the defaults instead. Put it back, or write one with 'idle-queue install'" >&2
+  exit 2
 fi
 for _v in NQ_POLL_S NQ_MIN_LEFT_S NQ_KILL_AFTER_S NQ_IDLE_SETTLE_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S \
     NQ_PREEMPT_KILL_AFTER_S NQ_IDLE_LOG_S; do
@@ -1843,7 +1864,7 @@ service_ends() {
     sleep 0.5
   done
 }
-# move_units <timer_state of the old timer>: the new timer is on before the old one goes off
+# move_units <enabled or no>: the new timer is on before the old one goes off
 move_units() {
   local old="$SYSTEMD_DIR/$OLD_UNIT" new="$SYSTEMD_DIR/$UNIT" path="" x
   if plain "$old.service"; then path=$(sed -n 's/^Environment="PATH=\(.*\)"$/\1/p' "$old.service" | tail -n 1); fi
@@ -1854,7 +1875,7 @@ move_units() {
   if [ "$1" = enabled ]; then
     systemctl --user daemon-reload
     systemctl --user enable --now "$UNIT.timer"
-    systemctl --user disable --now "$OLD_UNIT.timer"
+    if plain "$old.timer"; then systemctl --user disable --now "$OLD_UNIT.timer"; fi
     service_ends "$OLD_UNIT"
   fi
   for x in service timer; do make_link "$UNIT.$x" "$old.$x"; done
@@ -1973,7 +1994,7 @@ cmd_migrate() {
   Q=${Q%/}
   if [ "${1:-}" = --undo ] && [ $# -eq 1 ]; then undo_migrate; return 0; fi
   [ $# -eq 0 ] || die "migrate takes no argument but --undo"
-  local enabled from=$Q
+  local enabled=no from=$Q x
   if ! old_install; then
     if [ -x "$BIN_DIR/idle-queue" ]; then echo "nothing to migrate: the queue here has its new name ($Q)"; start_runner "$UNIT"
     else echo "nothing to migrate: no night-queue is installed here ('idle-queue install' sets a queue up)"; fi
@@ -1983,7 +2004,11 @@ cmd_migrate() {
   if [ -e "$OLD_D" ] && [ -e "$NEW_D" ] && [ ! "$OLD_D" -ef "$NEW_D" ]; then
     die "migrate: $OLD_D and $NEW_D both exist, as two queues. Nothing was changed; move one of them away first"
   fi
-  enabled=$(timer_state "$OLD_UNIT") || die "migrate: the service manager doesn't answer (systemctl --user). Nothing was changed; run this again"
+  # (after a try cut short, it may be the new timer that is on)
+  for x in "$OLD_UNIT" "$UNIT"; do
+    x=$(timer_state "$x") || die "migrate: the service manager doesn't answer (systemctl --user). Nothing was changed; run this again"
+    if [ "$x" = enabled ]; then enabled=enabled; fi
+  done
   mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
   ensure_dirs
   take_lock
@@ -2028,6 +2053,7 @@ start_runner() {
     echo "timer:    not on; 'idle-queue install' turns it on"
     return 0
   fi
+  systemctl --user daemon-reload                                  # (a try that was cut short may not have got to it)
   systemctl --user start --no-block "$1.service"
   read -r state t <<<"$(window "$(date +%s)")"
   if ! idle_on && [ "$state" = out ]; then echo "timer:    on; the runner starts $(when "$t")"; return 0; fi

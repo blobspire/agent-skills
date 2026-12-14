@@ -31,7 +31,7 @@ OLD_COPY = os.environ.get("IDLE_QUEUE_TEST_OLD")
 
 # A service manager for one user, as far as these tests need one: `enable`, `disable`, `start`, `show`, `is-enabled`.
 # A unit is the file in $HOME/.config/systemd/user (a link is an alias), and a service is its ExecStart in a session of
-# its own, with its Environment.
+# its own, with its Environment. It remembers the units as they were when it last read them (NeedDaemonReload).
 SYSTEMCTL = r'''#!/usr/bin/env python3
 import os, re, subprocess, sys
 from pathlib import Path
@@ -74,11 +74,16 @@ def start(unit):
     with open(state / "pids", "a") as out:
         out.write(f"{p.pid}\n")
 
+def view():
+    return repr(sorted((p.name, os.readlink(p) if p.is_symlink() else p.read_text()) for p in units.glob("*-queue.*") if p.is_file()))
+
 if cmd == "show-environment":
     print("PATH=/usr/bin")
 elif cmd == "show":
     prop, unit = rest[1], rest[2]
-    print({"FragmentPath": file(unit) or "", "ActiveState": "activating" if running(unit) else "inactive"}[prop])
+    loaded = state / "loaded"
+    print({"FragmentPath": file(unit) or "", "ActiveState": "activating" if running(unit) else "inactive",
+           "NeedDaemonReload": "no" if loaded.exists() and loaded.read_text() == view() else "yes"}[prop])
 elif cmd == "is-enabled":
     f = file(rest[0])
     word = "not-found" if not f else "alias" if f.name != rest[0] else \
@@ -96,6 +101,8 @@ elif cmd == "start":
     start(rest[0])
 elif cmd not in ("daemon-reload", "list-timers"):
     sys.exit(f"the stand-in doesn't know: {args}")
+if cmd in ("enable", "disable", "daemon-reload"):
+    (state / "loaded").write_text(view())
 '''
 
 # Stands in for each command with which migrate changes something. It counts them (one that is repeated while it waits
@@ -256,6 +263,7 @@ class Machine:
             t.assertEqual(os.readlink(self.units / f"night-queue.{x}"), f"idle-queue.{x}")
         t.assertEqual(self.systemctl("is-enabled", "idle-queue.timer").strip(), "enabled")
         t.assertFalse((self.fake / "night-queue.timer.enabled").exists())
+        t.assertEqual(self.systemctl("show", "-p", "NeedDaemonReload", "--value", "idle-queue.service").strip(), "no")
         t.assertEqual(sorted(p.name for p in self.home.rglob("*.new")), [])
         t.assertEqual(self.systemctl("show", "-p", "ActiveState", "--value", "idle-queue.service").strip(), "activating")
         kept = self.new / "before-idle-queue"
@@ -398,6 +406,9 @@ class Migrate(unittest.TestCase):
         m = self.machine(hasty=True)
         m.hold()
         name = m.add("a", "true\n")
+        # For the runners a slow machine: half a second between looking the settings file up and reading it.
+        program(m.home / ".local/bin/stat", f'#!/bin/bash\nsleep 0.5\nexec {shutil.which("stat")} "$@"\n')
+        quick = {"PATH": f"{m.bin}:{os.environ['PATH']}"}
         paths = [m.old / "queue" / f"{name}.sh", m.new / "queue" / f"{name}.sh", m.cmd, m.newcmd, m.cfg,
                  m.home / ".config/idle-queue/config"]
         for args, names in ((["migrate"], [0, 2, 4]), (["migrate", "--undo"], range(6)), (["migrate"], range(6))):
@@ -411,7 +422,7 @@ class Migrate(unittest.TestCase):
             watcher = threading.Thread(target=watch)
             watcher.start()
             try:
-                m.run(IQ, *args)
+                self.assertIn("the runner is up", m.run(IQ, *args, env=quick).stdout)
             finally:
                 stop.set()
                 watcher.join()
@@ -419,6 +430,57 @@ class Migrate(unittest.TestCase):
             self.assertEqual(gone, set(), args)
         m.check_migrated(self)
         self.assertFalse((m.home / ".local/state").exists())     # no second queue, at the default place
+
+    def test_a_runner_never_goes_by_the_defaults(self) -> None:
+        """The units name the settings file. One that moves while a runner starts is found again; without one, the runner
+        says so and ends. By the defaults it would have been up on an empty queue, with no idle check."""
+        m = self.machine(enable=False)
+        m.run(IQ, "migrate")
+        new_cfg = m.home / ".config/idle-queue/config"
+        looked = m.tmp / "looked"
+        program(m.bin / "stat", f'#!/bin/bash\ntouch {looked}\nsleep 1\nexec {shutil.which("stat")} "$@"\n')
+        m.env.update({"IDLE_QUEUE_CONFIG": str(new_cfg), "NIGHT_QUEUE_CONFIG": str(new_cfg)})
+        runner = m.start(m.newcmd, "run")
+        m.until(looked.exists, why="the runner looked its settings file up")
+        new_cfg.replace(m.home / "c")                             # as a restore by hand would: gone here, back there
+        m.cfg.unlink()
+        (m.home / "c").replace(m.cfg)
+        m.wait_for("runner up (idle-queue 2.0.0)")
+        runner.terminate()
+        runner.communicate(timeout=30)
+        m.cfg.unlink()
+        before = m.log()
+        for cmd in (m.newcmd, m.cmd):
+            r = m.run(cmd, "run", check=False)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"run: the settings file {new_cfg} is gone, and a runner doesn't go by the defaults", r.stderr)
+        self.assertEqual(m.log(), before)
+        self.assertFalse((m.home / ".local/state").exists())
+
+    def test_jobs_that_keep_starting_and_no_hold(self) -> None:
+        """Nobody held the queue: migrate is refused while a job runs, and gets in between two of them. Every job runs
+        once, whichever version starts it."""
+        m = self.machine(check="sleep 0.5; echo quiet")
+        (m.home / "ran").mkdir()
+        names = [m.add("j", f"echo x >> $HOME/ran/{i}\nsleep 0.3\n" + LONG.format(f"j{i}", i % 4), "--priority", str(i))
+                 for i in range(10, 30)]
+        waiters = {i: m.start(m.cmd, "wait", names[i - 10]) for i in (10, 20, 29)}
+        for _ in range(100):
+            r = m.run(IQ, "migrate", check=False)
+            if r.returncode == 0:
+                break
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("Nothing was changed", r.stderr)
+        left = int(re.search(r"\((\d+) job\(s\) queued\)", r.stdout)[1])
+        self.assertGreater(left, 0, "the jobs had all ended by then, so this showed nothing")
+        for i, w in waiters.items():
+            self.outcome(w, names[i - 10], f"j{i}", i % 4)
+        m.check_migrated(self)
+        self.assertEqual({p.name: p.read_text() for p in (m.home / "ran").iterdir()}, {str(i): "x\n" for i in range(10, 30)})
+        self.assertEqual(len(list((m.new / "done").iterdir())), 20)
+        starts = re.findall(r" (start \S+|migrated:) ", m.log())
+        self.assertEqual([x for x in starts if x != "migrated:"], [f"start {n}" for n in names])
+        self.assertEqual(starts.index("migrated:"), 20 - left)
 
     def shimmed(self, m: Machine, kill_at: int) -> dict[str, str]:
         d = m.tmp / f"shim{kill_at}-{time.time_ns()}"
@@ -482,6 +544,7 @@ class Migrate(unittest.TestCase):
                         self.assertFalse((m.units / f"idle-queue.{u}").exists())
                     self.assertEqual(m.systemctl("is-enabled", "night-queue.timer").strip(), "enabled")
                     self.assertFalse((m.fake / "idle-queue.timer.enabled").exists())
+                    self.assertEqual(m.systemctl("show", "-p", "NeedDaemonReload", "--value", "night-queue.timer").strip(), "no")
                     if kept:
                         self.assertIn("activating", m.systemctl("show", "-p", "ActiveState", "--value", "night-queue.service"))
                 else:
@@ -600,6 +663,19 @@ class Migrate(unittest.TestCase):
                 self.assertEqual(first, f"night-queue is now called idle-queue: use 'idle-queue {args[0]}' from now on "
                                         "(the old name still works)")
                 self.assertEqual(rest, got[0][2])
+        # a stderr that is full, closed or a pipe whose reader has gone changes nothing
+        for how in ("full", "closed", "broken pipe"):
+            got = []
+            for m in (old, new):
+                read_end, broken = os.pipe()
+                os.close(read_end)
+                redirect = {"full": "2> /dev/full", "closed": "2>&-", "broken pipe": ""}[how]
+                r = subprocess.run(["bash", "-c", f'"$0" where {redirect}', str(m.cmd)], env=m.env, stderr=broken,
+                                   stdout=subprocess.PIPE, text=True)
+                os.close(broken)
+                got.append((r.returncode, plain(m, r.stdout)))
+            with self.subTest(stderr=how):
+                self.assertEqual(got, [(0, "QUEUE\n")] * 2)
         # a run: the same log, as far as a reader of the old one goes
         for m in (old, new):
             c = m.cfg.read_text()

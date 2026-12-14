@@ -186,6 +186,8 @@ idle-queue release --owner "<your session>"      # once they have stopped (the r
 ```
 - Hold until a conservative estimate of when they'll stop. A hold that ends too early lets the load in while they
   still work; one that ends late only costs the queue some time, because you release it as soon as they stop.
+- Look at `status` first. There is one hold at a time: a new one replaces the one that is there, also somebody else's,
+  and `release` then clears it. If somebody holds the queue, ask them, or leave it.
 - `--until` is the next time the clock shows that time, by day or by night, so within the next 24 hours. `hold`
   prints when that is and how far off. Read it: 12:30 typed for 00:30 holds the whole night. `hold` adds a note when
   a hold covers a whole window, but doesn't refuse it.
@@ -269,12 +271,15 @@ keeps working until its queue is moved, and afterwards under both names.
 
 **Moving it** (ask the machine's owner; other agents' jobs are in that queue):
 ```
+night-queue status       # a "hold:" line? Stop here: somebody needs the machine, and your hold would replace theirs
 night-queue hold --until HH:MM --owner "<your session>" --reason "renaming the queue"   # leave yourself an hour
-night-queue wait <the running job>                       # if there is one: it finishes, and nothing new starts
+night-queue status       # again, until it has no "running:" line: a running job finishes, and nothing new starts
 <this skill's directory>/scripts/idle-queue migrate
-idle-queue status                                        # the same jobs, the hold, "runner up"
-idle-queue release --owner "<your session>"
+idle-queue status        # the same jobs, "runner up", and the hold: is it still yours?
+idle-queue release --owner "<your session>"              # only if it is
 ```
+- Don't `wait` for the running job instead of looking at `status`. If it is stopped because someone needs the machine, it
+  goes back in the queue, and your hold keeps it there.
 - If the queue has an idle check that goes by the name of a job's scope or of the service, first make it accept
   `idle-queue-job-<...>.scope` and `idle-queue.service` beside the old names. Otherwise it takes a job's own load for
   someone else's, and stops it.
