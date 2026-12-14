@@ -1920,7 +1920,7 @@ take_lock() {
 restore() { cp -p --remove-destination -- "$1" "$2.new" && mv -fT -- "$2.new" "$2"; }
 # undo_migrate: back to the old version, from a whole migration or one cut short: the old command, settings and units as
 # they were. The folder keeps its new name and the old one leads to it, and the new command stays: it goes by the old
-# settings then. As in migrate, each step leaves something that works.
+# settings then. As in migrate, each step leaves something that works, and no name is missing at any moment.
 undo_migrate() {
   local keep="$Q/before-idle-queue" on="" x
   names
@@ -1934,7 +1934,9 @@ undo_migrate() {
   if [ -f "$keep/night-queue" ]; then restore "$keep/night-queue" "$BIN_DIR/night-queue"; fi
   if [ -f "$keep/${OLD_C##*/}" ]; then
     restore "$keep/${OLD_C##*/}" "$OLD_C"
-    if [ "$OLD_C" != "$NEW_C" ]; then rm -f -- "$NEW_C"; fi
+    # the new name leads to the old file now. Were it removed, a command or a runner that had just picked it would find no
+    # settings, go by the defaults, and so use another queue.
+    if [ "$OLD_C" != "$NEW_C" ]; then make_link "$OLD_C" "$NEW_C"; fi
   fi
   if [ -f "$keep/$OLD_UNIT.timer" ] && [ -f "$keep/$OLD_UNIT.service" ]; then
     for x in service timer; do
@@ -1952,6 +1954,7 @@ undo_migrate() {
     rm -f -- "$SYSTEMD_DIR/$UNIT.timer" "$SYSTEMD_DIR/$UNIT.service"
     if [ -n "$on" ]; then systemctl --user daemon-reload; fi
   fi
+  mv -T -- "$keep" "$keep.new" && rm -rf -- "$keep.new"          # (a later migrate keeps what is there then)
   trap - EXIT
   log "migrate --undo: back to the night-queue from before"
   exec 9>&-
@@ -1990,7 +1993,10 @@ cmd_migrate() {
   Q=$(realpath -- "$NEW_D")
   [ -d "$Q/queue" ] && [ "$Q" -ef "$OLD_D" ] || die "migrate: $OLD_D and $NEW_D should both lead to the queue, and don't"
   # 2. the settings. From here on both names read the new file.
-  if [ -f "$OLD_C" ] && { [ ! "$OLD_C" -ef "$NEW_C" ] || [ "$NQ_DIR" != "$Q" ]; }; then move_config "$Q"; fi
+  # (after an --undo the new name is a link to the old file: the other way round from here on)
+  if [ -f "$OLD_C" ] && { [ ! "$OLD_C" -ef "$NEW_C" ] || [ "$NQ_DIR" != "$Q" ] || { [ -L "$NEW_C" ] && plain "$OLD_C"; }; }; then
+    move_config "$Q"
+  fi
   CONFIG=$NEW_C NQ_DIR=$Q
   # 3. the units
   if plain "$SYSTEMD_DIR/$OLD_UNIT.timer" || plain "$SYSTEMD_DIR/$OLD_UNIT.service"; then move_units "$enabled"; fi

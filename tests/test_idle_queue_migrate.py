@@ -392,6 +392,34 @@ class Migrate(unittest.TestCase):
                 m.run(m.newcmd, "release")
                 self.outcome(waiter, name, "a", 4)
 
+    def test_no_name_goes_missing_on_the_way_back(self) -> None:
+        """The runner starts anew the moment --undo has its lock, and agents may be calling either command. One that
+        found its settings file gone would go by the defaults, and run, or queue into, another queue."""
+        m = self.machine(hasty=True)
+        m.hold()
+        name = m.add("a", "true\n")
+        paths = [m.old / "queue" / f"{name}.sh", m.new / "queue" / f"{name}.sh", m.cmd, m.newcmd, m.cfg,
+                 m.home / ".config/idle-queue/config"]
+        for args, names in ((["migrate"], [0, 2, 4]), (["migrate", "--undo"], range(6)), (["migrate"], range(6))):
+            gone, looks, stop = set(), [0], threading.Event()
+
+            def watch() -> None:
+                while not stop.is_set():
+                    gone.update(str(paths[i]) for i in names if not os.path.exists(paths[i]))
+                    looks[0] += 1
+
+            watcher = threading.Thread(target=watch)
+            watcher.start()
+            try:
+                m.run(IQ, *args)
+            finally:
+                stop.set()
+                watcher.join()
+            self.assertGreater(looks[0], 500)
+            self.assertEqual(gone, set(), args)
+        m.check_migrated(self)
+        self.assertFalse((m.home / ".local/state").exists())     # no second queue, at the default place
+
     def shimmed(self, m: Machine, kill_at: int) -> dict[str, str]:
         d = m.tmp / f"shim{kill_at}-{time.time_ns()}"
         d.mkdir()
@@ -427,6 +455,7 @@ class Migrate(unittest.TestCase):
                     self.assertIn("ended rc 0 (ok)", m.run(cmd, "wait", early).stdout)
                 timers = [u for u in ("night-queue", "idle-queue") if (m.fake / f"{u}.timer.enabled").exists()]
                 self.assertTrue(timers, "no timer is on")
+                kept = (m.old / "before-idle-queue").exists()
                 if then == "undo first":
                     r = m.run(IQ, "migrate", "--undo")
                 else:
@@ -438,18 +467,22 @@ class Migrate(unittest.TestCase):
                     m.hold()
                     m.until(lambda: not list((m.old / "running").glob("*.sh")), why="the second job may have started")
                     r = m.run(IQ, "migrate", *(["--undo"] if then == "run, then undo" else []))
-                self.assertIn("nothing to undo" if not (m.old / "before-idle-queue").exists() else "the runner is up", r.stdout)
+                    if then == "again":
+                        kept = True
+                self.assertIn("the runner is up" if kept else "nothing to undo", r.stdout)
                 if "undo" in then:
                     self.assertEqual(m.cmd.read_text(), m.released)
                     self.assertFalse(m.cfg.is_symlink())
                     self.assertIn(f"NQ_DIR={m.old}\n", m.cfg.read_text())
-                    self.assertFalse((m.home / ".config/idle-queue/config").exists())
+                    new_cfg = m.home / ".config/idle-queue/config"
+                    self.assertTrue(not os.path.lexists(new_cfg) or os.readlink(new_cfg) == str(m.cfg))
+                    self.assertFalse((m.old / "before-idle-queue").exists())
                     for u in ("service", "timer"):
                         self.assertFalse((m.units / f"night-queue.{u}").is_symlink())
                         self.assertFalse((m.units / f"idle-queue.{u}").exists())
                     self.assertEqual(m.systemctl("is-enabled", "night-queue.timer").strip(), "enabled")
                     self.assertFalse((m.fake / "idle-queue.timer.enabled").exists())
-                    if (m.old / "before-idle-queue").exists():
+                    if kept:
                         self.assertIn("activating", m.systemctl("show", "-p", "ActiveState", "--value", "night-queue.service"))
                 else:
                     m.check_migrated(self)
@@ -509,7 +542,8 @@ class Migrate(unittest.TestCase):
                     self.assertTrue((m.fake / "night-queue.timer.enabled").exists() or (m.fake / "idle-queue.timer.enabled").exists())
                 self.assertIn("the runner is up", m.run(m.newcmd, "migrate", "--undo").stdout)
                 after = {k: v for k, v in m.tree().items() if not k.startswith("runs/")}
-                after.pop(".local/bin/idle-queue")                # the new command stays, for whoever learned the name
+                after.pop(".local/bin/idle-queue")                # the new command stays, for whoever learned the name,
+                self.assertEqual(after.pop(".config/idle-queue/config"), f"-> {m.cfg}")       # and has the same settings
                 self.assertEqual(after, before)
                 self.assertIn(f"queued:  {x} ", m.run(m.newcmd, "status").stdout)
                 m.run(m.cmd, "release")
