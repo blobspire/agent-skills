@@ -1405,6 +1405,14 @@ class Implement(Case):
                                     "sleep 6; grep triple calc.py", env={"OFFLOAD_CHECK_SECONDS": "1"})
         self.assertEqual((code, r["check"]["passed_before_the_change"]), (0, None), text)
 
+    @unittest.skipUnless(shutil.which("c++"), "needs a C++ compiler")
+    def test_compiles_cpp(self) -> None:
+        self.write("a.cpp", "#include <cassert>\n#include <vector>\nint main() { assert(std::vector<int>(3).size() == 3); }\n")
+        build = "c++ a.cpp -o a.out && ./a.out && rm a.out"
+        code, r, text = self.job("implement", [f"subprocess.run({build!r}, shell=True, check=True)\n" + self.GOOD],
+                                 "--setup", build, "--check", build)
+        self.assertEqual((code, r["files"]), (0, ["M\tcalc.py"]), text)
+
     def test_dependencies_that_were_not_installed(self) -> None:
         self.write("pyproject.toml", "[project]\nname = 'x'\n")
         step = "open('pyproject.toml', 'a').write('dependencies = [\"no-such\"]\\n')"

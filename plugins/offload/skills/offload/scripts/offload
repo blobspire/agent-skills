@@ -1161,9 +1161,11 @@ def base_env() -> dict:
     """The environment for git, the agent and the checks: none of the caller's variables but a few harmless ones."""
     keep = {k: os.environ[k] for k in ("LANG", "LC_ALL", "TZ", "USER", "LOGNAME") if k in os.environ}
     path = [p for p in (os.environ.get("PATH") or os.defpath).split(os.pathsep) if os.path.isabs(p)]
-    tools = "/Library/Developer/CommandLineTools/usr/bin"
-    if "/usr/bin" in path and os.path.isdir(tools):  # macOS's /usr/bin/git only looks up this one, and needs a cache
-        path.insert(path.index("/usr/bin"), tools)
+    tools = "/Library/Developer/CommandLineTools"
+    if "/usr/bin" in path and os.path.isdir(f"{tools}/usr/bin"):
+        # macOS's /usr/bin/git and c++ only look these up, and need a cache for it. They also tell c++ where the SDK is.
+        path.insert(path.index("/usr/bin"), f"{tools}/usr/bin")
+        keep["SDKROOT"] = f"{tools}/SDKs/MacOSX.sdk"
     return {**keep, "PATH": os.pathsep.join(path), "TERM": "dumb", "CI": "1", "NO_COLOR": "1",
             "PYTHONDONTWRITEBYTECODE": "1", "GIT_TERMINAL_PROMPT": "0"}
 
