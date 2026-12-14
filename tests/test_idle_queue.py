@@ -1,4 +1,4 @@
-r"""Tests for plugins/night-queue/skills/night-queue/scripts/night-queue.
+r"""Tests for plugins/idle-queue/skills/idle-queue/scripts/idle-queue.
 
 They run the real script against a throwaway HOME and config, with windows a few seconds long around the current
 time, so the runner's order, polling, deadline, lock, recovery and the waiter are exercised end to end; a stub idle
@@ -9,7 +9,7 @@ all.
 The end-to-end tests start and stop real processes as you. On a machine where that matters, run them in a PID namespace
 without the session bus, where a wrong signal can reach nothing outside (only the tests that need scopes are skipped):
   bwrap --ro-bind / / --dev /dev --tmpfs /tmp --tmpfs /run --proc /proc --unshare-user --unshare-pid --die-with-parent \
-    python3 -m unittest tests.test_night_queue
+    python3 -m unittest tests.test_idle_queue
 """
 from __future__ import annotations
 
@@ -31,8 +31,15 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-NQ = REPO / "plugins" / "night-queue" / "skills" / "night-queue" / "scripts" / "night-queue"
+NQ = REPO / "plugins" / "idle-queue" / "skills" / "idle-queue" / "scripts" / "idle-queue"
 NEEDED = ("bash", "flock", "timeout", "date", "find", "awk", "ps")
+
+
+def clean_env() -> dict[str, str]:
+    """This process's environment without anything that leads to a real queue: this suite may itself run as a job of
+    one, with that queue's settings in its environment."""
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("IDLE_QUEUE_", "NIGHT_QUEUE_", "NIGHT_END")) and k not in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
 
 
 def hms(t: dt.datetime) -> str:
@@ -72,18 +79,16 @@ def alive(pid: int) -> bool:
 
 @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in NEEDED),
                      "needs Linux with bash, flock, timeout and GNU date")
-class NightQueue(unittest.TestCase):
+class IdleQueue(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="nq-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="iq-test-"))
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.q = self.tmp / "q"
         self.cfg = self.tmp / "config"
-        self.env = {**os.environ, "HOME": str(self.home), "NIGHT_QUEUE_CONFIG": str(self.cfg),
-                    "NIGHT_QUEUE_WAIT_POLL_S": "1", "NIGHT_QUEUE_SYSTEMD_DIR": str(self.tmp / "units"),
-                    "NIGHT_QUEUE_BIN_DIR": str(self.tmp / "bin")}
-        for var in ("NIGHT_QUEUE_OWNER", "NIGHT_QUEUE_JOB_MARK"):    # (the mark: this suite may itself run as a job)
-            self.env.pop(var, None)
+        self.env = {**clean_env(), "HOME": str(self.home), "IDLE_QUEUE_CONFIG": str(self.cfg),
+                    "IDLE_QUEUE_WAIT_POLL_S": "1", "IDLE_QUEUE_SYSTEMD_DIR": str(self.tmp / "units"),
+                    "IDLE_QUEUE_BIN_DIR": str(self.tmp / "bin")}
         self.procs: list[subprocess.Popen] = []
 
     def tearDown(self) -> None:
@@ -111,7 +116,7 @@ class NightQueue(unittest.TestCase):
     def nq(self, *args: str, check: bool = True, timeout: float = 60) -> subprocess.CompletedProcess:
         r = subprocess.run([str(NQ), *args], env=self.env, capture_output=True, text=True, timeout=timeout)
         if check and r.returncode != 0:
-            self.fail(f"night-queue {' '.join(args)} exited {r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+            self.fail(f"idle-queue {' '.join(args)} exited {r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
         return r
 
     def start(self, *args: str) -> subprocess.Popen:
@@ -163,7 +168,7 @@ class NightQueue(unittest.TestCase):
         self.assertNotEqual(self.nq("window", check=False).returncode, 0)
         self.assertNotEqual(self.nq("status", check=False).returncode, 0)
         self.assertEqual(self.nq("run", check=False).returncode, 2)
-        self.assertIn("cannot start: night-queue: the window's start and stop are the same time", self.log())
+        self.assertIn("cannot start: idle-queue: the window's start and stop are the same time", self.log())
         self.window("00:00", "7:50")
         self.assertEqual(self.nq("run", check=False).returncode, 2)
         self.assertIn("not a time of day", self.log())
@@ -183,7 +188,7 @@ class NightQueue(unittest.TestCase):
     # -- running jobs ----------------------------------------------------------------------------------------------
     def test_runs_in_priority_order_and_a_failure_does_not_stop_the_queue(self) -> None:
         self.open_for(6)
-        b = self.add("second", 'echo "cwd=$PWD end=$NIGHT_END job=$NIGHT_QUEUE_JOB"\n', "--priority", "20")
+        b = self.add("second", 'echo "cwd=$PWD end=$IDLE_QUEUE_DEADLINE job=$IDLE_QUEUE_JOB"\n', "--priority", "20")
         a = self.add("first", "echo first; exit 3\n", "--priority", "10")
         self.assertEqual((a, b), ("10_first", "20_second"))
         self.run_window()
@@ -330,7 +335,7 @@ class NightQueue(unittest.TestCase):
         self.assertIn(f"end {good} rc 0", self.log())
         status = self.nq("status").stdout
         self.assertIn("skipped: $'10_a\\nb' ", status)           # quoted, so it can be pasted into a cancel
-        self.assertIn("night-queue cancel 11_a\\ b removes it", status)
+        self.assertIn("idle-queue cancel 11_a\\ b removes it", status)
         self.assertNotIn("queued:  1", status)
         for path in odd:
             self.nq("cancel", path.name.removesuffix(".sh"))
@@ -424,7 +429,7 @@ class NightQueue(unittest.TestCase):
     def test_bad_numeric_settings_stop_the_runner_loudly(self) -> None:
         self.open_for(5, min_left="10m")
         self.assertEqual(self.nq("run", check=False).returncode, 2)
-        self.assertIn("cannot start: night-queue: NQ_MIN_LEFT_S must be a whole number", self.log())
+        self.assertIn("cannot start: idle-queue: NQ_MIN_LEFT_S must be a whole number", self.log())
         self.assertEqual(self.nq("add", str(self.job("x", "true\n")), "--owner", "t", "--purpose", "p",
                                  check=False).returncode, 2)
         self.assertFalse((self.q / "queue").exists() and list((self.q / "queue").glob("*.sh")))
@@ -612,7 +617,7 @@ class NightQueue(unittest.TestCase):
         self.assertIn(f"removed {queued}", self.nq("cancel", queued).stdout)
         self.assertIn(f"stopped {running}", self.nq("cancel", running).stdout)
         out, _ = w_running.communicate(timeout=30)
-        self.assertIn("cancelled (night-queue cancel)", out)
+        self.assertIn("cancelled (idle-queue cancel)", out)
         w_queued.communicate(timeout=30)
         self.assertEqual(w_queued.returncode, 4)
         self.assertEqual(self.nq("cancel", "50_nothing", check=False).returncode, 2)
@@ -727,7 +732,7 @@ class NightQueue(unittest.TestCase):
         first = self.nq("add", str(ok), "--owner", "me", "--purpose", "p", "--needs", "cpu, 1 min")
         self.assertIn("queued 50_ok", first.stdout)
         self.assertIn("policy: lab research only", first.stdout)
-        self.assertIn("night-queue wait 50_ok", first.stdout)
+        self.assertIn("idle-queue wait 50_ok", first.stdout)
         self.assertEqual(self.nq("add", str(ok), "--owner", "me", "--purpose", "p", check=False).returncode, 2)
         queued = text(self.q / "queue" / "50_ok.sh")
         self.assertIn("# owner: me\n# purpose: p\n# needs: cpu, 1 min\n", queued)
@@ -761,7 +766,7 @@ class NightQueue(unittest.TestCase):
     def test_a_held_runner_starts_jobs_once_the_hold_ends_with_the_same_deadline(self) -> None:
         self.open_for(12)
         end = int(self.nq("window").stdout.split()[1])
-        name = self.add("after", 'echo "end=$NIGHT_END"\n')
+        name = self.add("after", 'echo "end=$IDLE_QUEUE_DEADLINE"\n')
         until = dt.datetime.now().replace(microsecond=0) + dt.timedelta(seconds=4)
         out = self.hold(until).stdout
         self.assertIn(f"held: no job starts before {until:%a %F %H:%M:%S}", out)
@@ -812,7 +817,7 @@ class NightQueue(unittest.TestCase):
             time.sleep(0.1)
         until = dt.datetime.now().replace(microsecond=0) + dt.timedelta(seconds=6)
         out = self.hold(until).stdout
-        self.assertIn(f"{first} keeps running (night-queue cancel {first} stops it)", out)
+        self.assertIn(f"{first} keeps running (idle-queue cancel {first} stops it)", out)
         runner.wait(timeout=40)
         self.assertIn(f"end {first} rc 0\n", self.log())
         self.assertLess(self.logged_at(f"end {first}"), until.timestamp())
@@ -927,9 +932,9 @@ class NightQueue(unittest.TestCase):
         self.checks = self.tmp / "checks.log"
         stub = self.tmp / "idle-check"
         stub.write_text("#!/bin/bash\n"
-                        f'echo "$(date +%s) mark=${{NIGHT_QUEUE_RUNNING_MARK:-}} own=${{NIGHT_QUEUE_JOB_MARK:-}} '
-                        f'job=${{NIGHT_QUEUE_JOB:-}} pgid=${{NIGHT_QUEUE_JOB_PGID:-}} '
-                        f'cg=${{NIGHT_QUEUE_JOB_CGROUP:-}}" >> {self.checks}\n'
+                        f'echo "$(date +%s) mark=${{IDLE_QUEUE_RUNNING_MARK:-}} own=${{IDLE_QUEUE_JOB_MARK:-}} '
+                        f'job=${{IDLE_QUEUE_JOB:-}} pgid=${{IDLE_QUEUE_JOB_PGID:-}} '
+                        f'cg=${{IDLE_QUEUE_JOB_CGROUP:-}}" >> {self.checks}\n'
                         f's=$(cat {self.machine})\n'
                         'case $s in\n'
                         '  idle) echo "nobody around"; exit 0 ;;\n'
@@ -982,7 +987,7 @@ class NightQueue(unittest.TestCase):
 
     def test_an_idle_machine_starts_a_job_only_after_the_settle_time(self) -> None:
         self.idle_setup(settle=3)
-        name = self.add("idle", 'echo "mode=$NIGHT_QUEUE_MODE end=$NIGHT_END start=$(date +%s)"\n',
+        name = self.add("idle", 'echo "mode=$IDLE_QUEUE_MODE end=$IDLE_QUEUE_DEADLINE start=$(date +%s)"\n',
                         "--max-runtime", "1h")
         runner = self.start("run")
         self.wait_for_log(f"end {name} rc 0", 20)
@@ -994,7 +999,7 @@ class NightQueue(unittest.TestCase):
         out = self.job_log(name)
         self.assertIn("mode=idle", out)
         end, start = (int(x.split("=")[1]) for x in out.split()[1:3])
-        self.assertLessEqual(abs(end - start - 3600), 3)                          # NIGHT_END = start + max runtime
+        self.assertLessEqual(abs(end - start - 3600), 3)                          # IDLE_QUEUE_DEADLINE = start + max runtime
         status = self.nq("status").stdout
         self.assertIn("mode:    idle: outside the window", status)
         self.assertIn("idle (nobody around); idle since", status)
@@ -1005,7 +1010,7 @@ class NightQueue(unittest.TestCase):
         self.idle_setup(settle=1, kill_after=2)
         count = self.tmp / "count"
         name = self.add("resumable", f"n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo $n > {count}\n"
-                                     'echo "run $n mode=$NIGHT_QUEUE_MODE"\n'
+                                     'echo "run $n mode=$IDLE_QUEUE_MODE"\n'
                                      '[ "$n" -ge 2 ] && exit 0\n'
                                      "trap 'echo checkpointed; exit 143' TERM\n"
                                      "sleep 300 & wait\n", "--priority", "30")
@@ -1118,7 +1123,7 @@ class NightQueue(unittest.TestCase):
     def test_inside_the_window_an_idle_machine_starts_at_once(self) -> None:
         self.idle_setup(open_for=20, settle=60)
         end = int(self.nq("window").stdout.split()[1])
-        name = self.add("night", 'echo "mode=$NIGHT_QUEUE_MODE end=$NIGHT_END"\n', "--max-runtime", "1h")
+        name = self.add("night", 'echo "mode=$IDLE_QUEUE_MODE end=$IDLE_QUEUE_DEADLINE"\n', "--max-runtime", "1h")
         runner = self.start("run")
         self.wait_for_log(f"end {name} rc 0", 10)
         self.assertIn(f"mode=window end={end}", self.job_log(name))   # the window's end, not start + max runtime
@@ -1129,7 +1134,7 @@ class NightQueue(unittest.TestCase):
         self.idle_setup(open_for=60, settle=4, state="busy", kill_after=1)
         count = self.tmp / "count"
         name = self.add("night", f"n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo $n > {count}\n"
-                                 'echo "run $n mode=$NIGHT_QUEUE_MODE"\n[ "$n" -ge 2 ] && exit 0\nsleep 300\n')
+                                 'echo "run $n mode=$IDLE_QUEUE_MODE"\n[ "$n" -ge 2 ] && exit 0\nsleep 300\n')
         runner = self.start("run")
         self.wait_for_log("idle check: busy (someone is busy)", 10)
         time.sleep(2)
@@ -1154,8 +1159,8 @@ class NightQueue(unittest.TestCase):
         with self.cfg.open("a") as f:
             f.write("# changed\n")
         self.wait_for_log("its command or settings changed; the runner restarts to load them", 10)
-        self.wait_until(lambda: self.log().count("runner up (night-queue") == 2, 10, "it did not come back")
-        name = self.add("after", 'echo "mode=$NIGHT_QUEUE_MODE"\n')
+        self.wait_until(lambda: self.log().count("runner up (idle-queue") == 2, 10, "it did not come back")
+        name = self.add("after", 'echo "mode=$IDLE_QUEUE_MODE"\n')
         self.wait_for_log(f"end {name} rc 0", 15)
         self.assertIn("mode=idle", self.job_log(name))
         self.assertIsNone(runner.poll())
@@ -1172,8 +1177,8 @@ class NightQueue(unittest.TestCase):
                     "--idle-settle", "20m", "--no-enable")
         self.assertIn("idle check: idle now (all quiet)", r.stdout)
         self.assertIn("idle check: " + str(stub) + ", settle 20m", r.stdout)
-        service = text(self.tmp / "units" / "night-queue.service")
-        timer = text(self.tmp / "units" / "night-queue.timer")
+        service = text(self.tmp / "units" / "idle-queue.service")
+        timer = text(self.tmp / "units" / "idle-queue.timer")
         self.assertIn("TimeoutStartSec=infinity", service)
         self.assertRegex(service, r"TimeoutStopSec=\d+s")   # longer than the grace its job gets, see below
         self.assertIn("whenever the machine is idle", service)
@@ -1189,8 +1194,8 @@ class NightQueue(unittest.TestCase):
         self.assertIn(str(stub), text(self.cfg))             # a refused install changes nothing
         self.assertEqual(self.nq("install", "--idle-settle", "soon", "--no-enable", check=False).returncode, 2)
         self.nq("install", "--idle-check", "", "--no-enable")      # '' removes it: the window-only units again
-        self.assertNotIn("OnUnitInactiveSec", text(self.tmp / "units" / "night-queue.timer"))
-        self.assertRegex(text(self.tmp / "units" / "night-queue.service"), r"TimeoutStartSec=\d+s")
+        self.assertNotIn("OnUnitInactiveSec", text(self.tmp / "units" / "idle-queue.timer"))
+        self.assertRegex(text(self.tmp / "units" / "idle-queue.service"), r"TimeoutStartSec=\d+s")
         self.assertIn("mode:    off", self.nq("status").stdout)
 
     # -- review round 1 ----------------------------------------------------------------------------------------------
@@ -1232,7 +1237,7 @@ class NightQueue(unittest.TestCase):
         self.wait_for_log("start", 5)
         unit = text(self.q / "running" / f"{name}.pid").split()[3]
         cgroup = text(self.q / "running" / f"{name}.cg").strip()
-        self.assertRegex(unit, rf"^night-queue-job-\d+-{name}-\d+\.scope$")   # its own transient scope
+        self.assertRegex(unit, rf"^idle-queue-job-\d+-{name}-\d+\.scope$")   # its own transient scope
         self.assertTrue(cgroup.endswith("/" + unit), cgroup)
         self.assertEqual(text(Path(f"/proc/{first}/cgroup")).strip(), f"0::{cgroup}")
         time.sleep(1.5)
@@ -1362,7 +1367,7 @@ class NightQueue(unittest.TestCase):
 
     def test_the_check_gets_the_mark_under_another_name(self) -> None:
         self.idle_setup(settle=1)
-        name = self.add("marked", "echo \"mark=$NIGHT_QUEUE_JOB_MARK\"\nsleep 300\n")
+        name = self.add("marked", "echo \"mark=$IDLE_QUEUE_JOB_MARK\"\nsleep 300\n")
         runner = self.start("run")
         self.wait_until(lambda: "mark=" in self.job_log(name), 15, "the job never started")
         mark = self.job_log(name).split("mark=")[1].split()[0]
@@ -1381,7 +1386,7 @@ class NightQueue(unittest.TestCase):
         self.env["PATH"] = f"{fake}:{self.env['PATH']}"
         self.idle_setup(settle=1, extra="NQ_JOB_SCOPE=off\n")
         mine = self.tmp / "child.pid"
-        name = self.add("desktop", f"env | grep ^NIGHT_QUEUE_JOB_MARK > {manager}\nsleep 300 & echo $! > {mine}\nsleep 300\n")
+        name = self.add("desktop", f"env | grep ^IDLE_QUEUE_JOB_MARK > {manager}\nsleep 300 & echo $! > {mine}\nsleep 300\n")
         runner = self.start("run")
         self.wait_until(lambda: mine.exists() and text(mine).strip(), 15, "the job never started")
         var, value = text(manager).strip().split("=")
@@ -1416,8 +1421,8 @@ class NightQueue(unittest.TestCase):
         # as a real check: the job's work is its own by the mark only, and anything else of it is someone's load
         chk.write_text(f'#!/bin/bash\nfor f in {old} {new}; do\n'
                        '  p=$(cat $f 2>/dev/null); [ -n "$p" ] && [ -e "/proc/$p" ] || continue\n'
-                       '  if [ -z "$NIGHT_QUEUE_RUNNING_MARK" ] \\\n'
-                       '      || ! grep -qzxF "NIGHT_QUEUE_JOB_MARK=$NIGHT_QUEUE_RUNNING_MARK" "/proc/$p/environ"; then\n'
+                       '  if [ -z "$IDLE_QUEUE_RUNNING_MARK" ] \\\n'
+                       '      || ! grep -qzxF "IDLE_QUEUE_JOB_MARK=$IDLE_QUEUE_RUNNING_MARK" "/proc/$p/environ"; then\n'
                        '    echo "own work outside the job"; exit 1\n  fi\n'
                        f'  echo "${{f##*/}}" >> {seen}\ndone\n'
                        f's=$(cat {self.tmp}/machine); echo "someone is $s"; [ "$s" = idle ]\n')
@@ -1591,7 +1596,7 @@ class NightQueue(unittest.TestCase):
     def test_a_job_that_keeps_being_preempted_lets_the_others_go_first(self) -> None:
         # the check takes this job's own load for someone else's, as it may: it can never run through
         chk = self.tmp / "unfair"
-        chk.write_text('#!/bin/bash\n[ "$NIGHT_QUEUE_JOB" != 10_unfair ] || { echo "busy: its own load"; exit 1; }\n'
+        chk.write_text('#!/bin/bash\n[ "$IDLE_QUEUE_JOB" != 10_unfair ] || { echo "busy: its own load"; exit 1; }\n'
                        'echo idle\n')
         chk.chmod(0o755)
         self.idle_setup(open_for=600, settle=1, check=str(chk))
@@ -1606,7 +1611,7 @@ class NightQueue(unittest.TestCase):
         out, _ = waiter.communicate(timeout=15)                   # woken once, at the third
         self.assertEqual(waiter.returncode, 5, out)
         self.assertRegex(out, rf"{unfair} has not ended: it was stopped 3 times .*: \d\d:\d\d \(busy: its own load\);")
-        self.assertIn(f"night-queue wait {unfair}", out)
+        self.assertIn(f"idle-queue wait {unfair}", out)
         self.stop(runner)
         self.nq("cancel", unfair, check=False)                    # (unless the stop found it running again)
         # the count starts over when it is queued again
@@ -1684,9 +1689,9 @@ class NightQueue(unittest.TestCase):
     def test_a_check_that_outlasts_the_job_is_run_again(self) -> None:
         # it starts while the job runs, and says busy because the job is gone by its end
         chk, calls = self.tmp / "slow", self.tmp / "calls"
-        chk.write_text(f'#!/bin/bash\necho "job=$NIGHT_QUEUE_JOB" >> {calls}\n'
-                       '[ -n "$NIGHT_QUEUE_JOB" ] || { echo idle; exit 0; }\nsleep 1.5\n'
-                       'kill -0 "$NIGHT_QUEUE_JOB_PGID" 2>/dev/null || { echo "could not tell"; exit 1; }\necho idle\n')
+        chk.write_text(f'#!/bin/bash\necho "job=$IDLE_QUEUE_JOB" >> {calls}\n'
+                       '[ -n "$IDLE_QUEUE_JOB" ] || { echo idle; exit 0; }\nsleep 1.5\n'
+                       'kill -0 "$IDLE_QUEUE_JOB_PGID" 2>/dev/null || { echo "could not tell"; exit 1; }\necho idle\n')
         chk.chmod(0o755)
         self.idle_setup(open_for=600, settle=30, check=str(chk), extra="NQ_IDLE_TIMEOUT_S=5\n")
         first = self.add("a", "sleep 2\n", "--priority", "10")
@@ -1802,7 +1807,7 @@ class NightQueue(unittest.TestCase):
                 d.mkdir()
                 chk = d / "check"
                 chk.write_text("#!/bin/bash\n"
-                               'if [ -z "$NIGHT_QUEUE_JOB" ]; then echo idle; exit 0; fi\n'
+                               'if [ -z "$IDLE_QUEUE_JOB" ]; then echo idle; exit 0; fi\n'
                                f'touch {d}/go; sleep {check_sleep}; echo "busy now"; exit 1\n')
                 chk.chmod(0o755)
                 self.idle_setup(settle=0, check=str(chk))
@@ -1904,7 +1909,7 @@ class NightQueue(unittest.TestCase):
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)                     # its own new session: p and what it started
             p.wait()
-            self.fail(f"night-queue {' '.join(args)} did not end within {seconds} s")
+            self.fail(f"idle-queue {' '.join(args)} did not end within {seconds} s")
         return subprocess.CompletedProcess(args, p.returncode, text(out), text(err))
 
     def test_a_queue_file_that_is_not_a_plain_small_file_neither_blocks_nor_fills_the_memory(self) -> None:
@@ -1928,7 +1933,7 @@ class NightQueue(unittest.TestCase):
                     (self.q / "running" / "50_gone.sh").write_text("#!/bin/bash\n# owner: x\n")
                     if where.endswith(".cg"):                    # .cg is read when the record names a scope
                         boot = text(Path("/proc/sys/kernel/random/boot_id")).strip()
-                        (self.q / "running" / "50_gone.pid").write_text(f"0 0 {boot} night-queue-job-1-50_gone-1.scope\n")
+                        (self.q / "running" / "50_gone.pid").write_text(f"0 0 {boot} idle-queue-job-1-50_gone-1.scope\n")
                     path = self.q / where
                     path.unlink(missing_ok=True)
                     make(path)
@@ -1952,7 +1957,7 @@ class NightQueue(unittest.TestCase):
                         self.assertIn("is not a regular file", r.stderr)
                     else:
                         self.assertEqual(r.returncode, 0, r.stderr)
-                        self.assertIn("night-queue job 50_old ended rc 0", r.stdout)
+                        self.assertIn("idle-queue job 50_old ended rc 0", r.stdout)
                         self.assertLess(len(r.stdout), 100_000)
         for make in (fifo, device):
             with self.subTest(kind=make.__name__, file=".lock"):
@@ -2035,21 +2040,21 @@ class NightQueue(unittest.TestCase):
         r = self.nq("install", "--start", "00:00", "--stop", "07:50", "--dir", str(self.q), "--policy",
                     "lab research only", "--memory-max", "40G", "--no-enable")
         self.assertIn("not enabled", r.stdout)
-        service = text(self.tmp / "units" / "night-queue.service")
-        timer = text(self.tmp / "units" / "night-queue.timer")
-        self.assertIn(f'ExecStart="{self.tmp}/bin/night-queue" run', service)
+        service = text(self.tmp / "units" / "idle-queue.service")
+        timer = text(self.tmp / "units" / "idle-queue.timer")
+        self.assertIn(f'ExecStart="{self.tmp}/bin/idle-queue" run', service)
         self.assertIn("MemoryMax=40G", service)
         self.assertIn(f"TimeoutStartSec={7 * 3600 + 50 * 60 + 3600 + 900}s", service)  # an hour for a DST night
         self.assertIn(f"TimeoutStopSec={120 + 30}s", service)   # the runner stops its job (120 s grace) before it dies
         self.assertIn("OnStartupSec=2min", timer)
         self.assertIn("OnCalendar=*-*-* 00:00", timer)
         self.assertIn("Persistent=true", timer)
-        self.assertTrue(os.access(self.tmp / "bin" / "night-queue", os.X_OK))
+        self.assertTrue(os.access(self.tmp / "bin" / "idle-queue", os.X_OK))
         # a second install without flags keeps the settings, and the installed copy can reinstall itself
-        self.env["NIGHT_QUEUE_CONFIG"] = str(self.cfg)
+        self.env["IDLE_QUEUE_CONFIG"] = str(self.cfg)
         with self.cfg.open("a") as f:
             f.write("NQ_MIN_LEFT_S=1800\nNQ_KILL_AFTER_S=30\nNQ_POLL_S=20\n")
-        subprocess.run([str(self.tmp / "bin" / "night-queue"), "install", "--stop", "06:30", "--no-enable"],
+        subprocess.run([str(self.tmp / "bin" / "idle-queue"), "install", "--stop", "06:30", "--no-enable"],
                        env=self.env, check=True, capture_output=True, text=True)
         cfg = subprocess.run(["bash", "-c", '. "$1"; printf "%s|%s|%s|%s" "$NQ_STOP" "$NQ_POLICY" "$NQ_DIR" "$NQ_MEMORY_MAX"',
                               "_", str(self.cfg)], check=True, capture_output=True, text=True).stdout
@@ -2073,7 +2078,7 @@ class StopTargets(unittest.TestCase):
              '  if [ -n "$SILENT" ]; then return "$SILENT"; fi; echo "$MANAGER"; else echo "TIMEOUT $*"; fi; }\n'
              'MANAGER="PATH=/bin" SILENT=""\nsleep() { :; }\nlog() { echo "LOG $*"; }\n'
              'readonly -f kill systemctl systemd-run timeout sleep log\n'
-             'U=night-queue-job-$QTAG-50_a-20261212000000.scope\n\n'
+             'U=idle-queue-job-$QTAG-50_a-20261212000000.scope\n\n'
              # (its own mark for each shell, or what one case left running would be another's)
              'M=$QTAG.50_a.20261212$$.0123456789abcdef\n'
              # a real process with that environment, outside every scope and group named here; it ends by itself
@@ -2082,12 +2087,12 @@ class StopTargets(unittest.TestCase):
              'try() { aim "$@"; stop_job 1; echo "rc $?"; }\n')
 
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="nq-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="iq-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         (self.tmp / "config").write_text(f"NQ_DIR={self.tmp}/q\n")
 
     def sh(self, body: str, **more: str) -> str:
-        env = {**os.environ, "HOME": str(self.tmp), "NIGHT_QUEUE_CONFIG": str(self.tmp / "config"), "NQ": str(NQ), **more}
+        env = {**clean_env(), "HOME": str(self.tmp), "IDLE_QUEUE_CONFIG": str(self.tmp / "config"), "NQ": str(NQ), **more}
         # its own session, so its process group is its own (in a PID namespace an inherited one can read as 0)
         r = subprocess.run(["bash", "-c", self.STUBS + body], env=env, capture_output=True, text=True, timeout=60,
                            start_new_session=True)
@@ -2155,55 +2160,78 @@ class StopTargets(unittest.TestCase):
         no_scope = 'try 50_a "" "" "" "" "$M"; echo "P $P"'           # its timeout process is gone
         for aim in (with_scope, no_scope):
             with self.subTest(aim=aim):
-                self.assertEqual(self.signals(f'proc NIGHT_QUEUE_JOB_MARK="$M"; {aim}'), both)
+                self.assertEqual(self.signals(f'proc IDLE_QUEUE_JOB_MARK="$M"; {aim}'), both)
                 # a mark that only looks like it, another run's, the name the check gets it under, none
-                for other in ('NIGHT_QUEUE_JOB_MARK="${M}0"', 'NIGHT_QUEUE_JOB_MARK="x$M"', 'XNIGHT_QUEUE_JOB_MARK="$M"',
-                              'NIGHT_QUEUE_JOB_MARK="${M%f}e"', 'NIGHT_QUEUE_JOB_MARK=', 'NIGHT_QUEUE_RUNNING_MARK="$M"',
-                              'NOTE="a NIGHT_QUEUE_JOB_MARK=$M"', "NOTE=x"):
+                for other in ('IDLE_QUEUE_JOB_MARK="${M}0"', 'IDLE_QUEUE_JOB_MARK="x$M"', 'XIDLE_QUEUE_JOB_MARK="$M"',
+                              'IDLE_QUEUE_JOB_MARK="${M%f}e"', 'IDLE_QUEUE_JOB_MARK=', 'IDLE_QUEUE_RUNNING_MARK="$M"',
+                              'NOTE="a IDLE_QUEUE_JOB_MARK=$M"', "NOTE=x"):
                     self.assertEqual(self.signals(f"proc {other}; {aim}"), set(), other)
         # the one spared, and one that lost the mark (another process by then) after the listing
-        self.assertEqual(self.signals('proc NIGHT_QUEUE_JOB_MARK="$M"; aim 50_a "" "" "" "" "$M"; stop_job 1 "$P"'), set())
+        self.assertEqual(self.signals('proc IDLE_QUEUE_JOB_MARK="$M"; aim 50_a "" "" "" "" "$M"; stop_job 1 "$P"'), set())
         self.assertEqual(self.signals('proc NOTE=x; job_procs() { echo "$P"; }; aim 50_a "" "" "" "" "$M"; stop_job 1'), set())
 
+    def test_a_job_that_the_old_version_started_is_still_the_queues(self) -> None:
+        """Before 2.0.0 this was night-queue: its jobs' scopes and marks have that name, and a runner that takes over
+        from one must know them, and nothing that only looks like them."""
+        both = {"KILL -TERM P", "KILL -KILL P"}
+        for aim in ('elsewhere; try 50_a "$U" "/x/$U" "" "" "$M"; echo "P $P"', 'try 50_a "" "" "" "" "$M"; echo "P $P"'):
+            self.assertEqual(self.signals(f'proc NIGHT_QUEUE_JOB_MARK="$M"; {aim}'), both)
+            self.assertEqual(self.signals(f'proc NIGHT_QUEUE_JOB_MARK="$M" IDLE_QUEUE_JOB_MARK="$M"; {aim}'), both)
+            for other in ('NIGHT_QUEUE_JOB_MARK="${M}0"', 'NIGHT_QUEUE_RUNNING_MARK="$M"', 'DAY_QUEUE_JOB_MARK="$M"'):
+                self.assertEqual(self.signals(f"proc {other}; {aim}"), set(), other)
+        out = self.sh('U=${U/idle/night}; cgroup_of() { if [ "$1" = $$ ]; then echo /x/me; else echo "/x/$U"; fi; }\n'
+                      'job_procs() { echo 101; }\ntry 50_a "$U" "/x/$U" "" ""')
+        self.assertEqual({x for x in out.splitlines() if x.startswith("KILL")}, {"KILL -TERM 101", "KILL -KILL 101"})
+        self.refused('U=${U/idle/day}; try 50_a "$U" "/x/$U" "" ""', "is not one made for it")
+        self.refused('U=x${U/idle/night}; try 50_a "$U" "/x/$U" "" ""', "is not one made for it")
+        # the service manager has it under the old name, and this process itself
+        out = self.sh('MANAGER="NIGHT_QUEUE_JOB_MARK=$M"; proc IDLE_QUEUE_JOB_MARK="$M"; try 50_a "" "" "" "" "$M"')
+        self.assertNotIn("KILL", out)
+        self.assertIn("LOG the service manager has the environment of 50_a", out)
+        tag = self.sh("echo $QTAG").strip()
+        out = self.sh('M=$NIGHT_QUEUE_JOB_MARK; try 50_a "" "" "" "" "$M"',
+                      NIGHT_QUEUE_JOB_MARK=f"{tag}.50_a.20261212000000.0123456789abcdef")
+        self.assertIn("LOG refusing to stop 50_a: this process itself carries its mark", out)
+
     def test_a_mark_that_cannot_be_trusted_is_not_used(self) -> None:
-        self.refused('proc NIGHT_QUEUE_JOB_MARK="$M"; try 50_b "" "" "" "" "$M"', "is not one made for it")
+        self.refused('proc IDLE_QUEUE_JOB_MARK="$M"; try 50_b "" "" "" "" "$M"', "is not one made for it")
         for bad in ("x", "$M.", "${M/$QTAG/1$QTAG}", "${M%?}", "${M%?}G", "$QTAG.50_a..0123456789abcdef", "${M/50_a/.*}"):
-            self.refused(f'proc NIGHT_QUEUE_JOB_MARK="{bad}"; try 50_a "" "" "" "" "{bad}"', "is not one made for it")
-        self.refused('proc NIGHT_QUEUE_JOB_MARK=; try 50_a "" "" "" "" ""', "no scope and no process group")
+            self.refused(f'proc IDLE_QUEUE_JOB_MARK="{bad}"; try 50_a "" "" "" "" "{bad}"', "is not one made for it")
+        self.refused('proc IDLE_QUEUE_JOB_MARK=; try 50_a "" "" "" "" ""', "no scope and no process group")
         # this process is itself one of the job's: never, whatever else is known of the job
         sure = '50_a "$U" "/x/$U" "" "" "$M"'
         tag = self.sh("echo $QTAG").strip()
-        mark = {"NIGHT_QUEUE_JOB_MARK": f"{tag}.50_a.20261212000000.0123456789abcdef"}
+        mark = {"IDLE_QUEUE_JOB_MARK": f"{tag}.50_a.20261212000000.0123456789abcdef"}
         for aim in (sure, '50_a "" "" "" "" "$M"'):
-            out = self.sh(f"M=$NIGHT_QUEUE_JOB_MARK; elsewhere; try {aim}", **mark)
+            out = self.sh(f"M=$IDLE_QUEUE_JOB_MARK; elsewhere; try {aim}", **mark)
             self.assertNotIn("KILL", out)
             self.assertIn("LOG refusing to stop 50_a: this process itself carries its mark", out)
         # the service manager has it: the mark is dropped, the rest still holds
-        for manager in ('MANAGER=$\'A=1\\nNIGHT_QUEUE_JOB_MARK=\'$M$\'\\nB=2\'', "mark_shared() { true; }"):
-            out = self.sh(f'{manager}; proc NIGHT_QUEUE_JOB_MARK="$M"; try 50_a "" "" "" "" "$M"')
+        for manager in ('MANAGER=$\'A=1\\nIDLE_QUEUE_JOB_MARK=\'$M$\'\\nB=2\'', "mark_shared() { true; }"):
+            out = self.sh(f'{manager}; proc IDLE_QUEUE_JOB_MARK="$M"; try 50_a "" "" "" "" "$M"')
             self.assertNotIn("KILL", out)
             self.assertIn("LOG the service manager has the environment of 50_a", out)
-            out = self.sh(f'{manager}; proc NIGHT_QUEUE_JOB_MARK="$M"; elsewhere; job_procs() {{ echo 101; echo "$P"; }}\n'
+            out = self.sh(f'{manager}; proc IDLE_QUEUE_JOB_MARK="$M"; elsewhere; job_procs() {{ echo 101; echo "$P"; }}\n'
                           'cgroup_of() { case $1 in $$) echo /x/me ;; 101) echo "/x/$U" ;; *) echo /x/other ;; esac; }\n'
                           'try 50_a "$U" "/x/$U" "" "" "$M"')
             self.assertEqual({x for x in out.splitlines() if x.startswith("KILL")}, {"KILL -TERM 101", "KILL -KILL 101"})
         # it gets the mark between the TERM and the KILL
-        out = self.sh('proc NIGHT_QUEUE_JOB_MARK="$M"; aim 50_a "" "" "" "" "$M"; signal_job TERM; echo "P $P"\n'
-                      'MANAGER="NIGHT_QUEUE_JOB_MARK=$M"; signal_job KILL; echo "rc $?"')
+        out = self.sh('proc IDLE_QUEUE_JOB_MARK="$M"; aim 50_a "" "" "" "" "$M"; signal_job TERM; echo "P $P"\n'
+                      'MANAGER="IDLE_QUEUE_JOB_MARK=$M"; signal_job KILL; echo "rc $?"')
         self.assertRegex(out, r"KILL -TERM \d+")
         self.assertNotIn("KILL -KILL", out)
 
     def test_a_mark_the_manager_had_is_never_used_again(self) -> None:
         # it lost the mark again, but what it started meanwhile still carries it; another command reads the record
-        out = self.sh('mkdir -p "$Q/running"; echo "7 8 boot - $M" > "$Q/running/50_a.pid"; proc NIGHT_QUEUE_JOB_MARK="$M"\n'
-                      'MANAGER="NIGHT_QUEUE_JOB_MARK=$M"; aim 50_a "" "" "" "" "$M"; MANAGER=A=1; try 50_a "" "" "" "" "$M"\n'
+        out = self.sh('mkdir -p "$Q/running"; echo "7 8 boot - $M" > "$Q/running/50_a.pid"; proc IDLE_QUEUE_JOB_MARK="$M"\n'
+                      'MANAGER="IDLE_QUEUE_JOB_MARK=$M"; aim 50_a "" "" "" "" "$M"; MANAGER=A=1; try 50_a "" "" "" "" "$M"\n'
                       'cat "$Q/running/50_a.pid"')
         self.assertNotIn("KILL", out)
         self.assertIn("\n7 8 boot - -\n", out)
 
     def test_what_a_silent_manager_may_have_started_is_not_signalled(self) -> None:
         both = {"KILL -TERM P", "KILL -KILL P"}
-        proc, stop = 'proc NIGHT_QUEUE_JOB_MARK="$M"', 'stop_job 1; echo "P $P"'
+        proc, stop = 'proc IDLE_QUEUE_JOB_MARK="$M"', 'stop_job 1; echo "P $P"'
         scope, none = 'elsewhere; aim 50_a "$U" "/x/$U" "" "" "$M"', 'aim 50_a "" "" "" "" "$M"'
         for aim, rc in ((scope, 124), (scope, 1), (none, 124), (none, 137)):    # (a manager that made the job's scope exists)
             with self.subTest(aim=aim, rc=rc):
@@ -2223,7 +2251,7 @@ class StopTargets(unittest.TestCase):
     def test_what_was_left_for_a_silent_manager_is_finished_once_it_answers(self) -> None:
         # a lost job: the next runner has only its record, and the manager doesn't answer
         lost = ('mkdir -p "$Q/running" "$Q/done"; echo true > "$Q/running/50_a.sh"; echo "0 0 $(boot_id) - $M" > "$Q/running/50_a.pid"\n'
-                'proc NIGHT_QUEUE_JOB_MARK="$M"; echo "P $P"; SILENT=124; recover_lost runner; finish_left; echo "unfinished $?"\n')
+                'proc IDLE_QUEUE_JOB_MARK="$M"; echo "P $P"; SILENT=124; recover_lost runner; finish_left; echo "unfinished $?"\n')
         done = 'finish_left; echo "finished $?"; ls "$Q/running"; echo end'
         out = self.sh(lost + 'SILENT=; ' + done)                  # the mark is the job's alone
         pid = re.search(r"^P (\d+)$", out, re.M).group(1)
@@ -2235,7 +2263,7 @@ class StopTargets(unittest.TestCase):
         self.assertTrue(then.endswith("LOG stopped what 50_a had left running\nfinished 0\nend\n"), then)
         # noted before a reboot (or where the boot can't be told): the mark is from then, so nothing goes by it
         for boot in ("another-boot", "unknown"):
-            out = self.sh('mkdir -p "$Q/running"; proc NIGHT_QUEUE_JOB_MARK="$M"; boot_id() { echo "${BOOT:-unknown}"; }\n'
+            out = self.sh('mkdir -p "$Q/running"; proc IDLE_QUEUE_JOB_MARK="$M"; boot_id() { echo "${BOOT:-unknown}"; }\n'
                           f'echo "{boot} $M - -" > "$Q/running/50_a.left"; ' + done, BOOT="this-boot" * (boot != "unknown"))
             self.assertEqual(out, "finished 0\nend\n", boot)
         # other things under such a name: removed, and never shown as a job's
@@ -2247,7 +2275,7 @@ class StopTargets(unittest.TestCase):
         self.assertNotIn("KILL", out)
         self.assertRegex(out, r"(?m)^stopped 50_a, except for process\(es\) \d+: the service manager doesn't answer")
         # the manager has it too: what carries it is left alone for good
-        out = self.sh(lost + 'SILENT= MANAGER="NIGHT_QUEUE_JOB_MARK=$M"; ' + done)
+        out = self.sh(lost + 'SILENT= MANAGER="IDLE_QUEUE_JOB_MARK=$M"; ' + done)
         self.assertNotIn("KILL", out)
         self.assertIn("LOG the service manager has the environment of 50_a", out)
         self.assertTrue(out.endswith("finished 0\nend\n"), out)
