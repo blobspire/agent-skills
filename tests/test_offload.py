@@ -747,6 +747,7 @@ class Clone(Case):
         self.assertEqual((code, r["files"]), (0, ["A\tkept.log"]), text)
 
     def test_line_endings_are_left_alone(self) -> None:
+        self.git("config", "core.autocrlf", "false")
         (self.repo / "dos.txt").write_bytes(b"a\r\nb\r\n")
         self.commit("before there were attributes")
         self.write(".gitattributes", "* text=auto\n*.txt text\n*.bat text eol=crlf\n*.id ident\n")
