@@ -1924,7 +1924,11 @@ restore() { cp -p --remove-destination -- "$1" "$2.new" && mv -fT -- "$2.new" "$
 undo_migrate() {
   local keep="$Q/before-idle-queue" on="" x
   names
-  [ -d "$keep" ] || { echo "nothing to undo: $keep is not there, so nothing was migrated"; return 0; }
+  if [ ! -d "$keep" ]; then
+    echo "nothing to undo: $keep is not there (nothing was migrated, or it is all undone)"
+    if plain "$SYSTEMD_DIR/$OLD_UNIT.timer"; then start_runner "$OLD_UNIT"; fi      # (an --undo cut short at its very end)
+    return 0
+  fi
   for x in "$UNIT" "$OLD_UNIT"; do
     case $(timer_state "$x") in enabled) on=1 ;; "") die "migrate: the service manager doesn't answer (systemctl --user). Nothing was changed; run this again" ;; esac
   done
@@ -1935,8 +1939,10 @@ undo_migrate() {
   if [ -f "$keep/${OLD_C##*/}" ]; then
     restore "$keep/${OLD_C##*/}" "$OLD_C"
     # the new name leads to the old file now. Were it removed, a command or a runner that had just picked it would find no
-    # settings, go by the defaults, and so use another queue.
-    if [ "$OLD_C" != "$NEW_C" ]; then make_link "$OLD_C" "$NEW_C"; fi
+    # settings, go by the defaults, and so use another queue. (A move cut short before it was made needs no link.)
+    if [ "$OLD_C" != "$NEW_C" ]; then
+      if [ -f "$NEW_C" ]; then make_link "$OLD_C" "$NEW_C"; else rm -f -- "$NEW_C.new"; fi
+    fi
   fi
   if [ -f "$keep/$OLD_UNIT.timer" ] && [ -f "$keep/$OLD_UNIT.service" ]; then
     for x in service timer; do
