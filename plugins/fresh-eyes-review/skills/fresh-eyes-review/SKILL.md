@@ -55,7 +55,9 @@ didn't write it, and have them prove bugs by running the code. Reading code form
 
 ## Cost
 Reviews are expensive. One strong reviewer at high effort has used about 280k tokens, and one review ran 8 rounds
-with 29 reviewers over 11 hours, plateauing from round 2 to round 6. Keep to any budget the user's instructions set. Choose the reviewers, their model and effort, and
+with 29 reviewers over 11 hours, plateauing from round 2 to round 6. Keep to any budget the user's instructions set. If the
+`offload` skill is set up and allows this repo, its reviewers run on another model's API: add them for breadth, and keep
+a strong reviewer for the surface where a missed bug costs most. Choose the reviewers, their model and effort, and
 the number of rounds by where the next real bug most likely is.
 
 ## Report

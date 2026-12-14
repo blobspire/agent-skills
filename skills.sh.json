@@ -4,6 +4,7 @@
     "./plugins/fresh-eyes-review/skills",
     "./plugins/heartbeat/skills",
     "./plugins/night-queue/skills",
+    "./plugins/offload/skills",
     "./plugins/synced-episode-viewer/skills"
   ]
 }
