@@ -59,13 +59,17 @@ two of them. So an empty list doesn't show that a change is safe to ship.
 Write the brief for someone who has never seen the project: the files to touch, the behaviour wanted with an example,
 what is out of scope, and what done looks like. `--check` is the gate. The tool runs it after the agent stops, on a new
 copy of the repo with the patch applied, and sends a failure back up to `--rounds` times (default 2). What `--setup`
-installed is put back as it was first, so a change the agent made there can't make the check pass.
+installed is put back as it was first, so a change the agent made there can't make the check pass. The check also runs
+once before the agent starts, for a quarter of the time at most, so it may hang when that is the bug to fix.
 
 The result names a `patch`. Read it before you apply it (`git apply <patch>`), then run the checks in your own tree:
 - `check.passed_before_the_change: true` means the check proves nothing about the new behaviour;
 - a note that lines were removed from existing tests means the gate may have been weakened;
 - a note about files git ignores names what the agent made or changed that can't be in a patch;
-- a note that `--setup` changed the same files means the patch has those changes too, such as a lock file's.
+- a note that `--setup` changed the same files means the patch has those changes too, such as a lock file's;
+- a note that the patch lacks files that `--setup` made or changed means the check passed with them in place. If the new
+  code needs them (a dependency added to `pyproject.toml`, a generated module), make the same change in your tree, or
+  the patch won't work there.
 
 You sign off on the change as if you wrote it.
 
@@ -102,13 +106,14 @@ folder (`job` in the result) keeps the prompts, the agent's full transcript and 
 ## What the sandbox does
 
 The agent can write only in its job folder, and read only that folder, the system and common toolchains: not your home
-folder, your other repos, or any credentials. It can't signal other processes. The API key stays in the `offload`
-process, which relays the model requests. After the agent stops, nothing of its git repository is trusted or used.
+folder, your other repos, or any credentials. It can't signal other processes, or make a file grow past 4 GB (8 on
+macOS). The API key stays in the `offload` process, which relays the model requests. After the agent stops, nothing of
+its git repository is trusted or used.
 - **Linux** (Landlock and seccomp, kernel 6.12+): outgoing TCP is limited to ephemeral ports, so the agent's own test
   servers work while SSH, HTTP(S) and services on fixed ports don't. UDP and other kinds of network socket, such as a
-  robot's CAN bus, are blocked. Still open to it: a service on an
-  ephemeral port, shared memory in `/dev/shm`, a local service that listens on a unix socket (a database, Docker), and
-  the permissions and dates (not the contents) of files you own.
+  robot's CAN bus, are blocked. Still open to it: a service on an ephemeral port, shared memory in `/dev/shm`, a local
+  service that listens on a unix socket (a database, Docker), and the permissions and dates (not the contents) of files
+  you own.
 - **macOS** (`sandbox-exec`): no host but this machine is reachable, but every local port is. A process that detaches
   from the agent within a second can outlive the job, still sandboxed.
 
@@ -116,7 +121,7 @@ It guards against a model's mistakes. It isn't built to hold hostile code, so do
 
 New files that look like secrets (`.env`, keys, tokens) or are over 5 MB are left out of the copy, and a note names
 them. Secrets committed to git are not left out: whatever is in the repo's history can be sent to the API. Submodules
-are empty and Git LFS files are pointers.
+are empty unless `--setup` fills them (`git submodule update --init`), and Git LFS files are pointers.
 
 ## Set it up (once per machine)
 
