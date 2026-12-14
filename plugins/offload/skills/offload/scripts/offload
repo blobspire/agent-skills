@@ -176,11 +176,15 @@ def check_repo_allowed(cfg: dict, repo: str) -> None:
                           "That list is the owner's decision: do this work another way")
 
 
-def pick_model(cfg: dict, mode: str, asked: str | None) -> str:
-    name = asked or cfg.get("mode_models", {}).get(mode) or cfg["default_model"]
-    if name not in cfg["models"]:
-        raise Stop(USAGE, f"model {name!r} is not in {CONFIG}; it has: {', '.join(cfg['models'])}")
-    return name
+def pick_models(cfg: dict, mode: str, asked: str | None) -> list[str]:
+    """The models for a job. Only a review can have several: each one is a reviewer of its own."""
+    names = asked or cfg.get("mode_models", {}).get(mode) or cfg["default_model"]
+    names = [names] if isinstance(names, str) else list(dict.fromkeys(names))
+    if unknown := [n for n in names if n not in cfg["models"]]:
+        raise Stop(USAGE, f"model {unknown[0]!r} is not in {CONFIG}; it has: {', '.join(cfg['models'])}")
+    if len(names) > 1 and mode != "review":
+        raise Stop(USAGE, f"{CONFIG}: mode_models gives {mode} several models; only a review can have more than one")
+    return names
 
 
 # ------------------------------------------------------------------------------------------------- reaching the API
@@ -1477,7 +1481,7 @@ def review(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, 
     brief = brief_text(a.brief)
     rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out,
                          brief=f"\nAbout this change:\n{brief}\n" if brief else "")
-    focus = f"Look hardest at: {a.focus}\n" if a.focus else ""
+    focus = f"Look hardest at: {a.focus[0]}\n" if a.focus else ""
     files = len(job.names(job.base, job.tree))
     say(f"reviewing {files} files with {job.model}; job {job.dir}")
     stopped, usable = None, {"findings": []}
@@ -1522,6 +1526,47 @@ def review(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, 
         return job.result(error=f"unfinished, these findings are what it had written down: {stopped}",
                           **result), stopped.code
     return job.result(**result), OK
+
+
+def panel(a: argparse.Namespace, models: list[str]) -> tuple[dict, int]:
+    """A reviewer for each model and each --focus, side by side. Each is a job of its own, run by another copy of this
+    program, so that one that fails costs only its own findings. Returns the findings of all of them."""
+    crew = [(model, focus) for focus in a.focus or [""] for model in models]
+    running, reports = [], []
+    try:
+        for model, focus in crew:
+            cmd = [sys.executable, os.path.abspath(__file__), "review", f"--model={model}", f"--minutes={a.minutes}",
+                   f"--max-requests={a.max_requests}", *(f"--allow-read={p}" for p in a.allow_read)]
+            given = {"repo": a.repo, "base": a.base, "head": a.head, "brief": a.brief, "setup": a.setup, "focus": focus}
+            cmd += [f"--{name}={value}" for name, value in given.items() if value]
+            running.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE))
+        for p in running:
+            try:
+                reports.append(json.loads(p.communicate()[0]))
+            except ValueError:
+                reports.append({"error": f"it ended without a result (exit {p.returncode})"})
+    finally:
+        for p in running:
+            if p.poll() is None:
+                p.terminate()
+        for p in running:
+            p.wait()
+    findings, reviewers = [], []
+    for (model, focus), r in zip(crew, reports):
+        by = {"model": model, **({"focus": focus} if focus else {})}
+        findings += [{**f, **by} for f in r.get("findings") or []]
+        reviewers.append({**by, "findings": len(r.get("findings") or []),
+                          **{k: r[k] for k in ("error", "notes", "usage", "minutes", "job") if r.get(k) is not None}})
+    findings.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f["file"], str(f.get("line"))))
+    result = {"mode": "review", **{k: r[k] for r in reports for k in ("base", "files") if k in r}, "findings": findings,
+              **{k: [x for r in reports for x in r.get(k) or []] for k in ("checked", "not_checked")},
+              "reviewers": reviewers}
+    failed = [r for r in reviewers if "error" in r]
+    if failed:
+        why = list(dict.fromkeys(r["error"] for r in failed))
+        result["error"] = why[0] if len(why) == 1 and len(failed) == len(crew) else \
+            f"{len(failed)} of {len(crew)} reviewers didn't finish: " + "; ".join(f"{r['model']}: {r['error']}" for r in failed)
+    return result, next((p.returncode for p in running if p.returncode), OK)
 
 
 def implement(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, int]:
@@ -1770,7 +1815,8 @@ def doctor(cfg: dict) -> int:
             problems.append("models")
             print(f"models: the API no longer lists {', '.join(missing)}. It lists: {', '.join(listed)}")
         else:
-            print(f"models: {', '.join(cfg['models'])} (default {cfg['default_model']})")
+            print(f"models: {', '.join(cfg['models'])} (default {cfg['default_model']}; reviews by "
+                  f"{' and '.join(pick_models(cfg, 'review', None))})")
     except Stop as e:
         problems.append("api")
         print(f"api: {e}")
@@ -1799,20 +1845,21 @@ def main(argv: list[str]) -> int:
                                  epilog="See the offload skill's SKILL.md for how to use each one.")
     sub = ap.add_subparsers(dest="mode", required=True)
 
-    def job_parser(name: str, help_: str, minutes: float) -> argparse.ArgumentParser:
+    def job_parser(name: str, help_: str, minutes: float, requests: int = 200) -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_)
         p.add_argument("--head", help="the commit to work from (default: the working tree, uncommitted changes included)")
         p.add_argument("--model", help="a model from the config")
         p.add_argument("--minutes", type=float, default=minutes, help=f"time limit (default {minutes:g})")
-        p.add_argument("--max-requests", type=int, default=200, help="limit on model requests (default 200)")
+        p.add_argument("--max-requests", type=int, default=requests, help=f"limit on model requests (default {requests})")
         p.add_argument("--allow-read", action="append", default=[], metavar="PATH",
                        help="also let the agent read PATH (repeatable)")
         return p
 
-    p = job_parser("review", "find bugs in a change and prove them", 40)
+    p = job_parser("review", "find bugs in a change and prove them", 240, 2000)
     p.add_argument("--repo", default=".")
     p.add_argument("--base", help="compare with this ref (default: the repo's main branch)")
-    p.add_argument("--focus", help="the risk this reviewer should look at hardest")
+    p.add_argument("--focus", action="append", help="the risk a reviewer should look at hardest (repeatable: each one "
+                   "gets its own reviewers)")
     p.add_argument("--brief", help="a file or text: what was built, how to run it, known failures")
     p.add_argument("--setup", help="command that installs dependencies in the copy (runs outside the sandbox)")
     p = job_parser("implement", "make a change and return it as a patch", 60)
@@ -1842,17 +1889,20 @@ def main(argv: list[str]) -> int:
         ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: the agent's orphans come to this process
     job = api = None
     try:
-        model = pick_model(cfg, a.mode, a.model)
+        models = pick_models(cfg, a.mode, a.model)
         if a.repo:
             check_repo_allowed(cfg, a.repo)
             if not opencode_path().exists():
                 raise Stop(USAGE, "OpenCode isn't installed: run `offload setup`")
             if problems := sandbox_problems(cfg):
                 raise Stop(USAGE, problems[0])
-        api = Api(cfg)
-        api.open()
-        job = Job(a.mode, cfg, model, a.minutes)
-        result, code = {"review": review, "implement": implement, "ask": ask}[a.mode](a, cfg, api, job)
+        if a.mode == "review" and len(models) * len(a.focus or [""]) > 1:
+            result, code = panel(a, models)
+        else:
+            api = Api(cfg)
+            api.open()
+            job = Job(a.mode, cfg, models[0], a.minutes)
+            result, code = {"review": review, "implement": implement, "ask": ask}[a.mode](a, cfg, api, job)
     except Stop as e:
         result, code = {"error": str(e)}, e.code
     except Exception as e:
