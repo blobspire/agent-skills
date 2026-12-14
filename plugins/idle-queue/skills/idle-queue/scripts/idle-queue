@@ -1,42 +1,79 @@
 #!/usr/bin/env bash
-# night-queue: one shared off-hours job queue for the agents on a machine. Jobs run one at a time inside a nightly
-# window, and also whenever the machine is idle if the owner set an idle check. A job is stopped when the window ends,
-# or when the idle check says someone needs the machine (then it goes back in the queue), and the agent that queued
-# a job can be woken when it ends.
+# idle-queue: one shared job queue for the agents on a machine, for the hours when nobody needs it. Jobs run one at a
+# time inside a nightly window, and also by day whenever the machine is idle, if the owner set an idle check. A job is
+# stopped when the window ends, or when the idle check says someone needs the machine (then it goes back in the queue),
+# and the agent that queued a job can be woken when it ends.
 # Part of https://github.com/blobspire/agent-skills (MIT). Needs Linux with a systemd user session, bash 4.4+, GNU
 # date (or uutils), find, awk, cmp and ps, flock and timeout.
 #
-#   night-queue add <script> --owner WHO --purpose TEXT [--name NAME] [--priority NN] [--needs TEXT]
-#                            [--max-runtime DURATION] [--night-only]
-#   night-queue wait <job>                block until the job ends, then print its rc and the end of its log (or until it
+#   idle-queue add <script> --owner WHO --purpose TEXT [--name NAME] [--priority NN] [--needs TEXT]
+#                           [--max-runtime DURATION] [--night-only]
+#   idle-queue wait <job>                 block until the job ends, then print its rc and the end of its log (or until it
 #                                         was preempted three times)
-#   night-queue cancel <job>              drop a queued job, or stop a running one
-#   night-queue hold --until HH:MM --owner WHO --reason TEXT
+#   idle-queue cancel <job>               drop a queued job, or stop a running one
+#   idle-queue hold --until HH:MM --owner WHO --reason TEXT
 #                                         start no job before then, within the next 24 h (someone needs the machine, or
 #                                         to pause the queue); again to move it
-#   night-queue release [--owner WHO]     clear the hold
-#   night-queue status                    the window, the mode, the idle check, the timer, any hold, the jobs
-#   night-queue window [--at [YYYY-MM-DD] HH:MM[:SS]]   is that time inside the window, and when do jobs stop
-#   night-queue where                     the queue directory
-#   night-queue run                       the runner (the timer starts it at the window's start and after boot;
+#   idle-queue release [--owner WHO]      clear the hold
+#   idle-queue status                     the window, the mode, the idle check, the timer, any hold, the jobs
+#   idle-queue window [--at [YYYY-MM-DD] HH:MM[:SS]]   is that time inside the window, and when do jobs stop
+#   idle-queue where                      the queue directory
+#   idle-queue run                        the runner (the timer starts it at the window's start and after boot;
 #                                         with an idle check it stays up)
-#   night-queue install [--start HH:MM] [--stop HH:MM] [--dir DIR] [--policy TEXT] [--memory-max SIZE]
-#                       [--nice N] [--idle-check CMD] [--idle-settle DURATION] [--no-enable]
-#   night-queue uninstall
-#   night-queue version
+#   idle-queue install [--start HH:MM] [--stop HH:MM] [--dir DIR] [--policy TEXT] [--memory-max SIZE]
+#                      [--nice N] [--idle-check CMD] [--idle-settle DURATION] [--no-enable]
+#   idle-queue migrate [--undo]           move an installed night-queue (this tool's name before 2.0.0) to the new name,
+#                                         with its jobs, logs and settings; --undo goes back to the old version
+#   idle-queue uninstall
+#   idle-queue version
 set -euo pipefail
 # Said here, since an older bash (macOS ships 3.2) would stop further down with a syntax error instead.
 if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
-  echo "night-queue: needs Linux with systemd and bash 4.4 or newer (this is bash $BASH_VERSION on $(uname -s))" >&2
+  echo "idle-queue: needs Linux with systemd and bash 4.4 or newer (this is bash $BASH_VERSION on $(uname -s))" >&2
   exit 1
 fi
 shopt -s inherit_errexit 2>/dev/null || true
-VERSION=1.2.1
-PROG=night-queue
-UNIT=night-queue
-CONFIG="${NIGHT_QUEUE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/night-queue/config}"
-SYSTEMD_DIR="${NIGHT_QUEUE_SYSTEMD_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
-BIN_DIR="${NIGHT_QUEUE_BIN_DIR:-$HOME/.local/bin}"
+VERSION=2.0.0
+# The names: this tool was night-queue before 2.0.0. `migrate` moves an install to the new name and leaves the old ones
+# as links, so the old command, folder, settings file and units still lead here.
+UNIT="idle-queue"
+OLD_UNIT="night-queue"
+# Under its old name the command prints what it always printed, so whatever reads its output goes on working; the new
+# name goes to stderr.
+PROG=idle-queue SHOWN_UNIT=$UNIT DEADLINE_VAR=IDLE_QUEUE_DEADLINE MODE_VAR=IDLE_QUEUE_MODE
+if [ "${0##*/}" = night-queue ]; then
+  PROG=night-queue SHOWN_UNIT=$OLD_UNIT DEADLINE_VAR=NIGHT_END MODE_VAR=NIGHT_QUEUE_MODE
+  # (from a process of its own: stderr may be closed, full or a pipe nobody reads, and that must not change the result)
+  ( exec 3>&2 2>/dev/null; echo "night-queue is now called idle-queue: use 'idle-queue${1:+ $1}' from now on (the old name still works)" >&3 ) || true
+fi
+# from_env <NAME> [<default>]: $IDLE_QUEUE_<NAME>, or the same setting under its old name, $NIGHT_QUEUE_<NAME>. The old
+# command looks at the old one first, as its callers expect.
+from_env() {
+  local new="IDLE_QUEUE_$1" old="NIGHT_QUEUE_$1"
+  if [ "$PROG" = night-queue ]; then new="NIGHT_QUEUE_$1" old="IDLE_QUEUE_$1"; fi
+  new=${!new:-}
+  echo "${new:-${!old:-${2:-}}}"
+}
+# both <NAME=value>...: export each as IDLE_QUEUE_<NAME>, and as NIGHT_QUEUE_<NAME> for what was written for the old name
+both() { local kv; for kv; do export "IDLE_QUEUE_$kv" "NIGHT_QUEUE_$kv"; done; }
+# find_config: set CONFIG, the settings file
+find_config() {
+  local base
+  CONFIG=$(from_env CONFIG "${XDG_CONFIG_HOME:-$HOME/.config}/idle-queue/config")
+  case $CONFIG in */idle-queue/config | */night-queue/config)
+    base=${CONFIG%/*-queue/config}
+    CONFIG=$base/idle-queue/config
+    # an install that wasn't migrated yet, or only halfway: its own settings still count, so both names use one queue
+    if [ -f "$base/night-queue/config" ] && [ ! "$base/night-queue/config" -ef "$CONFIG" ]; then CONFIG=$base/night-queue/config; fi ;;
+  esac
+}
+find_config
+SYSTEMD_DIR=$(from_env SYSTEMD_DIR "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user")
+BIN_DIR=$(from_env BIN_DIR "$HOME/.local/bin")
+TIMER_UNIT=$UNIT
+if [ ! -f "$SYSTEMD_DIR/$UNIT.timer" ] && [ -f "$SYSTEMD_DIR/$OLD_UNIT.timer" ]; then
+  TIMER_UNIT=$OLD_UNIT SHOWN_UNIT=$OLD_UNIT                       # not migrated yet
+fi
 NAME_RE='^[A-Za-z0-9_-]+$'
 # name_ok <text>: a job name. In the C locale, since in others a range like a-z also takes in accented letters.
 name_ok() { local LC_ALL=C; [[ $1 =~ $NAME_RE ]]; }
@@ -47,10 +84,12 @@ SELF="" START_SIG=""
 if [ "${1:-}" = run ]; then SELF=$(realpath -- "${BASH_SOURCE[0]}"); START_SIG=$(self_sig); fi
 
 # Settings. `install` writes them all to $CONFIG; these are the defaults.
-NQ_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/night-queue"
+# (Their names kept the NQ_ of night-queue: other tools read the file.)
+NQ_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/idle-queue"
+if [ ! -e "$NQ_DIR" ] && [ -d "${NQ_DIR%/*}/night-queue" ]; then NQ_DIR="${NQ_DIR%/*}/night-queue"; fi  # not migrated
 NQ_START=00:00       # the window opens: the timer starts the runner and jobs may start
 NQ_STOP=07:50        # a running job gets TERM, then KILL after NQ_KILL_AFTER_S; nothing starts after it
-NQ_POLICY=""         # one line shown to every agent that queues a job: what this machine's nights are for
+NQ_POLICY=""         # one line shown to every agent that queues a job: what the machine's spare time is for
 NQ_MEMORY_MAX=""     # systemd MemoryMax for the runner and its jobs (empty: no cap)
 NQ_NICE=10
 NQ_IDLE_CHECK=""     # a command: exit 0 when nobody needs the machine, else busy, printing a one-line reason. Set,
@@ -65,9 +104,24 @@ NQ_MAX_RUNTIME_S=14400  # a job started outside the window stops after this, unl
 NQ_PREEMPT_KILL_AFTER_S=20  # after TERM, a job stopped because someone needs the machine gets this long before KILL
 NQ_IDLE_LOG_S=300    # the idle check's changes of result are logged at most this often (status always shows it)
 NQ_JOB_SCOPE=auto    # auto: each job runs in its own transient systemd scope when it can; off: by process group only
+# The file can be gone since it was looked up (someone moves or restores it): look again. A runner that was given a
+# settings file, as the units do, waits for it a little and then gives up. It never goes by the defaults instead: they
+# are another queue, in another folder, with no idle check.
+_named=""
+if [ "${1:-}" = run ]; then _named=$(from_env CONFIG); fi
+for _v in 1 2 3 4 5; do
+  if [ -f "$CONFIG" ]; then break; fi
+  if [ "$_v" -gt 1 ]; then sleep 0.5; fi
+  find_config
+  if [ -z "$_named" ]; then break; fi
+  START_SIG=$(self_sig)
+done
 if [ -f "$CONFIG" ]; then
   # shellcheck disable=SC1090
   . "$CONFIG"
+elif [ -n "$_named" ]; then
+  echo "idle-queue: run: the settings file $_named is gone, and a runner doesn't go by the defaults instead. Put it back, or write one with 'idle-queue install'" >&2
+  exit 2
 fi
 for _v in NQ_POLL_S NQ_MIN_LEFT_S NQ_KILL_AFTER_S NQ_IDLE_SETTLE_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S \
     NQ_PREEMPT_KILL_AFTER_S NQ_IDLE_LOG_S; do
@@ -193,7 +247,7 @@ read_history() {
   while IFS=$'\t' read -r j n new stuck why; do
     if [ -n "$j" ]; then PRE_N[$j]=$n PRE_NEW[$j]=$new STUCK[$j]=${stuck#-} PRE_WHY[$j]=$why; fi
   done < <(log_lines | awk '
-    /^[^ ]+ (window open|runner up [(]night-queue [^ ]*[)]); jobs stop at / {
+    /^[^ ]+ (window open|runner up [(](idle|night)-queue [^ ]*[)]); jobs stop at / {
       w = $0; sub(/^[^;]*; jobs stop at /, "", w); sub(/;.*/, "", w)
       if (w != win) { win = w; split("", new) }
     }
@@ -279,11 +333,11 @@ hold_on() { read_hold && [ "$HOLD_UNTIL" -gt "$(date +%s)" ]; }
 hold_desc() { echo "no job starts before $(when "$HOLD_UNTIL") (owner: ${HOLD_OWNER:-?}; reason: ${HOLD_REASON:-?})"; }
 
 # The idle check. run_check runs the owner's command once: in $HOME, with no stdin, for at most NQ_IDLE_TIMEOUT_S,
-# with NIGHT_QUEUE_DIR, and while a job runs NIGHT_QUEUE_JOB, NIGHT_QUEUE_JOB_PGID, NIGHT_QUEUE_JOB_UNIT (its scope,
-# if it has one), NIGHT_QUEUE_JOB_CGROUP (the cgroup that holds only that job, empty when there is none) and
-# NIGHT_QUEUE_RUNNING_MARK (the job's mark: its processes have NIGHT_QUEUE_JOB_MARK=<that> in their environment), so
-# the check can leave out the job's own load and nothing else. The mark has another name here, or the check's own
-# processes would count as the job's. It sets CHECK_RC (0: idle) and CHECK_REASON (the first line it printed). A
+# with IDLE_QUEUE_DIR, and while a job runs IDLE_QUEUE_JOB, IDLE_QUEUE_JOB_PGID, IDLE_QUEUE_JOB_UNIT (its scope,
+# if it has one), IDLE_QUEUE_JOB_CGROUP (the cgroup that holds only that job, empty when there is none) and
+# IDLE_QUEUE_RUNNING_MARK (the job's mark: its processes have IDLE_QUEUE_JOB_MARK=<that> in their environment), so
+# the check can leave out the job's own load and nothing else. Each also goes by its old name, NIGHT_QUEUE_<...>. The
+# mark has another name here, or the check's own processes would count as the job's. It sets CHECK_RC (0: idle) and CHECK_REASON (the first line it printed). A
 # timeout, a crash or a command that can't run counts as busy.
 CHECK_PID="" CHECK_RC=1 CHECK_REASON=""
 run_check() {
@@ -293,12 +347,12 @@ run_check() {
   # not where it was started by hand, next to whatever else runs there
   if [ -n "${CUR_JOB:-}" ] && [ -z "${CUR_UNIT:-}" ]; then
     cg=$(cgroup_of $$)
-    [[ $cg == */"$UNIT.service" ]] || cg=""
+    [[ $cg == */"$UNIT.service" || $cg == */"$OLD_UNIT.service" ]] || cg=""
   fi
   out=$(mktemp "${Q}/.idle-check.XXXXXX" 2>/dev/null || mktemp)
-  ( cd "$HOME" && NIGHT_QUEUE_DIR=$Q NIGHT_QUEUE_JOB=${CUR_JOB:-} NIGHT_QUEUE_JOB_PGID=${CUR_PID:-} \
-      NIGHT_QUEUE_JOB_UNIT=${CUR_UNIT:-} NIGHT_QUEUE_JOB_CGROUP=$cg NIGHT_QUEUE_RUNNING_MARK=$mark \
-      exec timeout --kill-after=2 "$NQ_IDLE_TIMEOUT_S" bash -c "$NQ_IDLE_CHECK" ) \
+  ( cd "$HOME" && both "DIR=$Q" "JOB=${CUR_JOB:-}" "JOB_PGID=${CUR_PID:-}" "JOB_UNIT=${CUR_UNIT:-}" \
+      "JOB_CGROUP=$cg" "RUNNING_MARK=$mark" \
+      && exec timeout --kill-after=2 "$NQ_IDLE_TIMEOUT_S" bash -c "$NQ_IDLE_CHECK" ) \
     > "$out" 2>&1 < /dev/null 7>&- 8>&- 9>&- &
   CHECK_PID=$!
   wait "$CHECK_PID" || rc=$?   # a signal to the runner interrupts this wait at once
@@ -417,7 +471,9 @@ cgroup_of() {
 # the job's if it is in the job's scope (without one: in the process group the runner started) or carries that mark.
 # The scope's name and the mark carry the queue directory, the job and its start, so two queues, two jobs or two runs
 # never share one.
-MARK_VAR=NIGHT_QUEUE_JOB_MARK
+# The mark goes by two names: the old one is what idle checks written before 2.0.0 look for, and what a job that a
+# night-queue runner started carries. A process with either is the job's.
+MARK_VARS=(IDLE_QUEUE_JOB_MARK NIGHT_QUEUE_JOB_MARK)
 # new_mark <job> <stamp>: a mark for that run of it
 new_mark() {
   local r
@@ -433,9 +489,11 @@ mark_ok() { local LC_ALL=C; [[ $1 =~ ^"$QTAG"[.]"$2"[.][0-9]+[.][0-9a-f]{16}$ ]]
 # failed and yet it made the scope of the job aimed at). KILL ends a try: a runner that is stopping ignores TERM, and
 # so does what it starts. (timeout then exits 137 or 124, depending on whose it is.)
 mark_shared() {
-  local out rc=0
+  local out rc=0 v
   out=$(timeout --signal=KILL 3 systemctl --user show-environment 2>/dev/null) || rc=$?
-  if [[ $'\n'$out$'\n' == *$'\n'"$MARK_VAR=$1"$'\n'* ]]; then return 0; fi
+  for v in "${MARK_VARS[@]}"; do
+    if [[ $'\n'$out$'\n' == *$'\n'"$v=$1"$'\n'* ]]; then return 0; fi
+  done
   if [ "$rc" = 124 ] || [ "$rc" = 137 ] || { [ "$rc" != 0 ] && [ -n "$T_UNIT" ]; }; then return 2; fi
   return 1
 }
@@ -463,8 +521,8 @@ check_scopes() {
 # shellcheck disable=SC2016
 IN_SCOPE='unit=$1 rec=$2; shift 2
 cg=$(sed -n "s/^0:://p" /proc/self/cgroup)
-if [[ $cg != */"$unit" ]]; then echo "night-queue: not started: it is in $cg, not in its own scope $unit" >&2; exit 75; fi
-echo "$cg" > "$rec" || { echo "night-queue: not started: cannot write $rec" >&2; exit 75; }
+if [[ $cg != */"$unit" ]]; then echo "idle-queue: not started: it is in $cg, not in its own scope $unit" >&2; exit 75; fi
+echo "$cg" > "$rec" || { echo "idle-queue: not started: cannot write $rec" >&2; exit 75; }
 exec "$@"'
 # scope_cgroup <job> <scope>: the cgroup that job's process wrote down, if it is that scope's; else nothing
 scope_cgroup() {
@@ -477,7 +535,7 @@ scope_cgroup() {
 # scope the runner made for that job, or, for a job that has no scope, in the process group it started, and the ones
 # that carry the job's mark. The target and each process are checked again right before every signal (target_ok and
 # in_target), and when the target can't be verified nothing is signalled and runner.log says why. In particular the
-# target is never the cgroup or the process group this night-queue command itself runs in, nor a mark it carries
+# target is never the cgroup or the process group this idle-queue command itself runs in, nor a mark it carries
 # itself: without a scope that cgroup also holds whatever else runs there (the terminal, the session that started the
 # runner).
 T_JOB="" T_UNIT="" T_CG="" T_PGID="" T_START="" T_MARK="" REFUSED="" REFUSED_SELF="" REFUSE_LOGGED=""
@@ -525,7 +583,7 @@ drop_rec_mark() {
 # target_ok: the aim names that job and nothing else. Sets REFUSED: why not, and REFUSED_SELF when it is because this
 # process is itself part of the job.
 target_ok() {
-  local LC_ALL=C own now name="^night-queue-job-$QTAG-${T_JOB:0:120}-[0-9]+[.]scope\$"
+  local LC_ALL=C own now name="^(idle|night)-queue-job-$QTAG-${T_JOB:0:120}-[0-9]+[.]scope\$"
   REFUSED="" REFUSED_SELF=""
   if ! name_ok "$T_JOB"; then
     REFUSED="it has no valid name"
@@ -562,7 +620,7 @@ marked() {
   local e
   [ -n "$T_MARK" ] || return 1
   while IFS= read -r -d '' e; do
-    if [ "$e" = "$MARK_VAR=$T_MARK" ]; then return 0; fi
+    if [ "$e" = "${MARK_VARS[0]}=$T_MARK" ] || [ "$e" = "${MARK_VARS[1]}=$T_MARK" ]; then return 0; fi
   done 2>/dev/null < "/proc/$1/environ" || true
   return 1
 }
@@ -597,7 +655,7 @@ job_procs() {
       ps -e -o pid=,pgid= 2>/dev/null | awk -v g="$T_PGID" '$2 == g { print $1 }' || true
     fi
     if [ -n "$T_MARK" ]; then
-      { LC_ALL=C grep -lzxsF -e "$MARK_VAR=$T_MARK" /proc/[0-9]*/environ || true; } | cut -d/ -f3
+      { LC_ALL=C grep -lzxsF -e "${MARK_VARS[0]}=$T_MARK" -e "${MARK_VARS[1]}=$T_MARK" /proc/[0-9]*/environ || true; } | cut -d/ -f3
     fi
   } | sort -un | while read -r p; do
     if [ "$(proc_field "$p" 1 || echo Z)" != Z ]; then echo "$p"; fi
@@ -812,7 +870,7 @@ preempt_grace() {
   if [ "$NQ_PREEMPT_KILL_AFTER_S" -lt "$NQ_KILL_AFTER_S" ]; then echo "$NQ_PREEMPT_KILL_AFTER_S"; else echo "$NQ_KILL_AFTER_S"; fi
 }
 # job_unit <job> <stamp>: the name of the scope for that run of it
-job_unit() { echo "night-queue-job-$QTAG-${1:0:120}-${2//[^0-9]/}.scope"; }
+job_unit() { echo "idle-queue-job-$QTAG-${1:0:120}-${2//[^0-9]/}.scope"; }
 
 # run_job <name> <seconds left> <log file> <end> <mode> <stamp>: run one job under the deadline (watched by the idle
 # check, when one is set), then stop whatever it left behind (see "What belongs to a job"), so the next job runs
@@ -830,15 +888,15 @@ run_job() {
   if [ "$SCOPES" = 1 ]; then
     unit=$(job_unit "$b" "$6")
     cmd=(systemd-run --user --scope --quiet --collect "${SD_ARGS[@]}" --unit="$unit" ${NQ_MEMORY_MAX:+-p "MemoryMax=$NQ_MEMORY_MAX"} \
-      -- bash -c "$IN_SCOPE" night-queue-job "$unit" "$Q/running/$b.cg" "${cmd[@]}")
+      -- bash -c "$IN_SCOPE" idle-queue-job "$unit" "$Q/running/$b.cg" "${cmd[@]}")
   fi
   # the record comes first: a job that isn't on record could not be found again if this runner were killed
   mark=$(new_mark "$b" "$6") || mark=""
   { echo "0 0 $(boot_id) ${unit:--} ${mark:--}" > "$rec"; } 2>/dev/null || return 1
   CUR_JOB=$b CUR_UNIT=$unit CUR_CG="" CUR_START="" CUR_MARK=$mark
   CLEAR_MARK=$mark; CLEAR_AT=$(tick) || CLEAR_AT=0         # nothing has this mark yet
-  ( cd "$HOME" && { [ -z "$mark" ] || export "$MARK_VAR=$mark"; } \
-      && NIGHT_QUEUE_JOB=$b NIGHT_END=$end NIGHT_QUEUE_MODE=$mode exec "${cmd[@]}" ) \
+  ( cd "$HOME" && { [ -z "$mark" ] || both "JOB_MARK=$mark"; } \
+      && both "JOB=$b" "MODE=$mode" && IDLE_QUEUE_DEADLINE=$end NIGHT_END=$end exec "${cmd[@]}" ) \
     > "$logf" 2>&1 < /dev/null 9>&- &
   CUR_PID=$!
   pid=$CUR_PID
@@ -950,12 +1008,12 @@ cmd_run() {
   fi
   read -r state end <<<"$w"
   if [ "$state" != in ] && ! idle_on; then log "outside the window ($NQ_START-$NQ_STOP); not starting"; return 0; fi
-  export NIGHT_QUEUE_DIR=$Q
+  both "DIR=$Q"
   local sig=$START_SIG
   if [ "$state" = in ]; then
-    log "runner up (night-queue $VERSION); jobs stop at $(when "$end")${NQ_IDLE_CHECK:+; idle check: $NQ_IDLE_CHECK}"
+    log "runner up (idle-queue $VERSION); jobs stop at $(when "$end")${NQ_IDLE_CHECK:+; idle check: $NQ_IDLE_CHECK}"
   else
-    log "runner up (night-queue $VERSION) outside the window ($NQ_START-$NQ_STOP); a job starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") (idle check: $NQ_IDLE_CHECK)"
+    log "runner up (idle-queue $VERSION) outside the window ($NQ_START-$NQ_STOP); a job starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") (idle check: $NQ_IDLE_CHECK)"
   fi
   local quiet=0 left s owner purpose gpu b j pick mark now held="" bad_hold="" mode="" prev_mode="" dl n_night n_skip
   local waiting="" waiting_logged=0 started left_over
@@ -1002,7 +1060,7 @@ cmd_run() {
       fi
       prev_mode=$mode quiet=0 waiting=""
     fi
-    # A hold (night-queue hold) keeps jobs from starting until its time; the deadline stays where it was, and the
+    # A hold (idle-queue hold) keeps jobs from starting until its time; the deadline stays where it was, and the
     # check above still applies once it ends. The hold is read again at least every NQ_POLL_S, so a release or a new
     # time takes effect within that.
     if read_hold && [ "$HOLD_UNTIL" -gt "$now" ]; then
@@ -1016,7 +1074,7 @@ cmd_run() {
       continue
     fi
     if [ -e "$Q/hold" ] && [ -z "$HOLD_UNTIL" ] && [ -z "$bad_hold" ]; then
-      log "ignoring $Q/hold: it has no valid 'until' line (night-queue release removes it)"
+      log "ignoring $Q/hold: it has no valid 'until' line (idle-queue release removes it)"
       bad_hold=1
     fi
     if [ -n "$held" ]; then
@@ -1031,7 +1089,7 @@ cmd_run() {
       if ! name_ok "${j%.sh}"; then
         n_skip=$(( n_skip + 1 ))
         if [ -z "${odd[$j]:-}" ]; then
-          log "not starting $(oneline "$j"): job names use letters, digits, - and _ only (use 'night-queue add'); skipping it"
+          log "not starting $(oneline "$j"): job names use letters, digits, - and _ only (use 'idle-queue add'); skipping it"
           odd[$j]=1
         fi
         continue
@@ -1050,7 +1108,7 @@ cmd_run() {
     if [ -z "$pick" ]; then
       if [ "$quiet" = 0 ]; then
         s="queue empty"
-        if [ "$n_skip" -gt 0 ]; then s="nothing to start; $n_skip skipped (night-queue status shows why)"; fi
+        if [ "$n_skip" -gt 0 ]; then s="nothing to start; $n_skip skipped (idle-queue status shows why)"; fi
         if [ "$mode" = window ]; then
           log "$s; looking again every ${NQ_POLL_S}s until $(when $(( end - NQ_MIN_LEFT_S )))"
         elif [ "$n_night" -gt 0 ]; then
@@ -1134,7 +1192,8 @@ cmd_run() {
 }
 
 cmd_add() {
-  local script="" name="" prio=50 owner="${NIGHT_QUEUE_OWNER:-}" purpose="" needs="" maxrt="" night=0
+  local script="" name="" prio=50 owner purpose="" needs="" maxrt="" night=0
+  owner=$(from_env OWNER)
   while [ $# -gt 0 ]; do
     case $1 in
       --name) [ $# -ge 2 ] || die "add: --name needs a value"; name=$2; shift 2 ;;
@@ -1150,7 +1209,7 @@ cmd_add() {
     esac
   done
   check_settings
-  [ -n "$script" ] || die "add: which script? (night-queue add <script> --owner WHO --purpose TEXT)"
+  [ -n "$script" ] || die "add: which script? ($PROG add <script> --owner WHO --purpose TEXT)"
   [ -f "$script" ] || die "add: no such file: $script"
   local v
   for v in owner purpose needs; do
@@ -1202,8 +1261,8 @@ cmd_add() {
   local now
   now=$(date +%s)
   if idle_on && [ "$night" = 0 ] && { [ "$state" = out ] || [ $(( t - now )) -le "$NQ_MIN_LEFT_S" ]; }; then
-    echo "outside the window it starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") and the jobs ahead of it are done; it then gets $(span "$mr") (\$NIGHT_END = its start + $(span "$mr"), \$NIGHT_QUEUE_MODE=idle), and it stops and goes back in the queue if the machine gets busy"
-    if ! runner_up; then echo "no runner is up: start one with 'systemctl --user start --no-block $UNIT.service'"; fi
+    echo "outside the window it starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") and the jobs ahead of it are done; it then gets $(span "$mr") (\$$DEADLINE_VAR = its start + $(span "$mr"), \$$MODE_VAR=idle), and it stops and goes back in the queue if the machine gets busy"
+    if ! runner_up; then echo "no runner is up: start one with 'systemctl --user start --no-block $SHOWN_UNIT.service'"; fi
   elif [ "$state" = out ]; then
     echo "it runs in the next window, from $(when "$t")${NQ_IDLE_CHECK:+ (--night-only: never when the machine is merely idle)}"
   elif [ $(( t - now )) -le "$NQ_MIN_LEFT_S" ]; then
@@ -1211,10 +1270,10 @@ cmd_add() {
   elif runner_up; then
     echo "the runner is up; it starts once the jobs ahead of it finish${NQ_IDLE_CHECK:+ and the idle check passes}"
   else
-    echo "inside the window, but no runner is up: start one with 'systemctl --user start --no-block $UNIT.service'"
+    echo "inside the window, but no runner is up: start one with 'systemctl --user start --no-block $SHOWN_UNIT.service'"
   fi
   if hold_on; then echo "the queue is held: $(hold_desc)"; fi
-  echo "to be woken when it ends, run this in the background: night-queue wait $job"
+  echo "to be woken when it ends, run this in the background: $PROG wait $job"
 }
 
 # last_end <job> < runner.log: "<rc> [at-window-end|at-max-runtime|cancelled|not-started|preempted]" of that job's last end line
@@ -1224,7 +1283,7 @@ rc_meaning() {
     "0 "*) echo "ok" ;;
     "lost "*) echo "its runner died while it ran (a reboot or a stopped service)" ;;
     *" not-started") echo "it never started: its systemd scope could not be made (its log has the error)" ;;
-    *" cancelled") echo "cancelled (night-queue cancel)" ;;
+    *" cancelled") echo "cancelled ($PROG cancel)" ;;
     "124 at-window-end") echo "stopped at the window's end" ;;
     "137 at-window-end") echo "killed: it did not stop after TERM at the window's end" ;;
     "124 at-max-runtime") echo "stopped at its max runtime (add --max-runtime; it had started outside the window)" ;;
@@ -1255,7 +1314,7 @@ preempted_out() {
 report() {
   local log p
   log=$(newest "$Q/logs" "$1.*.log")
-  echo "night-queue job $1 ended rc $2 ($(rc_meaning "$2" "${3:-}")); log: ${log:+$Q/logs/$log}"
+  echo "$PROG job $1 ended rc $2 ($(rc_meaning "$2" "${3:-}")); log: ${log:+$Q/logs/$log}"
   p=$(log_lines | preempts "$1" || true)
   if [ -n "$p" ]; then
     echo "preempted ${p%%$'\t'*} time(s) before this run, when the machine got busy: ${p#*$'\t'} (each stopped run has its own log in $Q/logs)"
@@ -1306,7 +1365,7 @@ cmd_wait() {
     [ -z "$rc" ] || report "$n" "$rc" "$why"
     if preempted_out "$n" "$from"; then
       why=$(log_lines | preempts "$n" || true)
-      echo "night-queue job $n has not ended: it was stopped ${why%%$'\t'*} times because the machine got busy: ${why#*$'\t'}"
+      echo "$PROG job $n has not ended: it was stopped ${why%%$'\t'*} times because the machine got busy: ${why#*$'\t'}"
       if [ -e "$Q/running/$n.sh" ]; then echo "it is running again now"
       else
         read_history
@@ -1315,7 +1374,7 @@ cmd_wait() {
         echo "it is still queued$why; it runs again from the top when its turn comes"
       fi
       echo "if the idle check takes the job's own load for someone else's, fix that; else make the job shorter or resumable, or cancel it and add it with --night-only"
-      echo "to go on waiting, run this again: night-queue wait $n"
+      echo "to go on waiting, run this again: $PROG wait $n"
       exit 5
     fi
     if [ ! -e "$Q/queue/$n.sh" ] && [ ! -e "$Q/running/$n.sh" ]; then
@@ -1329,10 +1388,10 @@ cmd_wait() {
     # a job that may run while the machine is idle doesn't wait for the next window: it can start before then
     if [ -e "$Q/queue/$n.sh" ] && ! idle_eligible "$Q/queue/$n.sh" \
         && log_lines "$((from + 1))" | awk '$2 == "window" && $3 == "over;" { f = 1 } END { exit !f }'; then
-      echo "night-queue job $n did not run in this window; it stays queued for the next one"
+      echo "$PROG job $n did not run in this window; it stays queued for the next one"
       exit 3
     fi
-    sleep "${NIGHT_QUEUE_WAIT_POLL_S:-15}"
+    sleep "$(from_env WAIT_POLL_S 15)"
   done
 }
 
@@ -1365,9 +1424,9 @@ cmd_cancel() {
   done
   if ! target_ok; then
     refuse
-    die "cancel: $n is in running/ but its processes can't be verified, so nothing was stopped: $REFUSED ('night-queue status' records a lost job)"
+    die "cancel: $n is in running/ but its processes can't be verified, so nothing was stopped: $REFUSED ('$PROG status' records a lost job)"
   fi
-  job_left || die "cancel: $n is ending or already lost: none of its processes is left ('night-queue status' shows which)"
+  job_left || die "cancel: $n is ending or already lost: none of its processes is left ('$PROG status' shows which)"
   rm -f -- "$Q/running/$n.cancel"
   : > "$Q/running/$n.cancel"
   log "cancel $n: stopping it"
@@ -1384,17 +1443,18 @@ cmd_cancel() {
 # the window's opening (12:30 typed for 00:30). Running it again replaces the hold, whoever set it. Jobs keep their
 # deadline, so a hold in the window only shortens their night.
 cmd_hold() {
-  local until="" owner="${NIGHT_QUEUE_OWNER:-}" reason="" v
+  local until="" owner reason="" v
+  owner=$(from_env OWNER)
   while [ $# -gt 0 ]; do
     case $1 in
       --until) [ $# -ge 2 ] || die "hold: --until needs HH:MM"; until=$2; shift 2 ;;
       --owner) [ $# -ge 2 ] || die "hold: --owner needs a value"; owner=$2; shift 2 ;;
       --reason) [ $# -ge 2 ] || die "hold: --reason needs a value"; reason=$2; shift 2 ;;
-      *) die "hold: unknown argument $1 (night-queue hold --until HH:MM --owner WHO --reason TEXT)" ;;
+      *) die "hold: unknown argument $1 ($PROG hold --until HH:MM --owner WHO --reason TEXT)" ;;
     esac
   done
   check_settings
-  [ -n "$until" ] || die "hold: until when? (night-queue hold --until HH:MM --owner WHO --reason TEXT)"
+  [ -n "$until" ] || die "hold: until when? ($PROG hold --until HH:MM --owner WHO --reason TEXT)"
   tod "$until" > /dev/null || exit 2
   for v in owner reason; do
     [[ ${!v} != *[$'\n\r']* ]] || die "hold: --$v is one line"
@@ -1434,7 +1494,7 @@ cmd_hold() {
   for f in "$Q"/running/*.sh; do
     [ -e "$f" ] || continue
     any=1
-    echo "a hold doesn't stop a job that is already running: $(basename "$f" .sh) keeps running (night-queue cancel $(basename "$f" .sh) stops it)"
+    echo "a hold doesn't stop a job that is already running: $(basename "$f" .sh) keeps running ($PROG cancel $(basename "$f" .sh) stops it)"
   done
   [ -n "$any" ] || echo "a hold doesn't stop a job that is already running (none is running now)"
   if [ -z "$we" ]; then
@@ -1443,19 +1503,19 @@ cmd_hold() {
   elif [ $(( we - h )) -le "$NQ_MIN_LEFT_S" ]; then
     echo "jobs stop at $(when "$we") as always, so no job starts in this window${NQ_IDLE_CHECK:+ (after it, they may on idle time)}"
   else
-    echo "jobs still stop at $(when "$we") (\$NIGHT_END doesn't move), so after the hold they have $(dur $(( we - h )))"
+    echo "jobs still stop at $(when "$we") (\$$DEADLINE_VAR doesn't move), so after the hold they have $(dur $(( we - h )))"
   fi
   local -a jobs
   mapfile -d '' -t jobs < <(queued)
-  echo "${#jobs[@]} job(s) queued. The hold ends by itself at $(when "$h"); clear it sooner with 'night-queue release'"
+  echo "${#jobs[@]} job(s) queued. The hold ends by itself at $(when "$h"); clear it sooner with '$PROG release'"
 }
 
 cmd_release() {
-  local owner="${NIGHT_QUEUE_OWNER:-}"
+  local owner; owner=$(from_env OWNER)
   while [ $# -gt 0 ]; do
     case $1 in
       --owner) [ $# -ge 2 ] || die "release: --owner needs a value"; owner=$2; shift 2 ;;
-      *) die "release: unknown argument $1 (night-queue release [--owner WHO])" ;;
+      *) die "release: unknown argument $1 ($PROG release [--owner WHO])" ;;
     esac
   done
   [[ $owner != *[$'\n\r']* ]] || die "release: --owner is one line"
@@ -1544,15 +1604,16 @@ cmd_status() {
     fi
   fi
   [ -z "$NQ_POLICY" ] || echo "policy:  $NQ_POLICY"
-  if [ -f "$SYSTEMD_DIR/$UNIT.timer" ]; then
-    echo "timer:   $(systemctl --user is-enabled "$UNIT.timer" 2>/dev/null || echo unknown); runner $(runner_up && echo up || echo not running)"
+  if [ -f "$SYSTEMD_DIR/$TIMER_UNIT.timer" ]; then
+    echo "timer:   $(systemctl --user is-enabled "$TIMER_UNIT.timer" 2>/dev/null || echo unknown); runner $(runner_up && echo up || echo not running)"
+    if [ "$PROG" = idle-queue ] && old_install; then echo "name:    this machine still has the queue as night-queue; 'idle-queue migrate' moves it"; fi
   else
-    echo "timer:   not installed (night-queue install)"
+    echo "timer:   not installed ($PROG install)"
   fi
   if hold_on; then
-    echo "hold:    $(hold_desc); set ${HOLD_SET:-?}; it doesn't stop a running job; 'night-queue release' clears it"
+    echo "hold:    $(hold_desc); set ${HOLD_SET:-?}; it doesn't stop a running job; '$PROG release' clears it"
   elif [ -e "$Q/hold" ] && [ -z "$HOLD_UNTIL" ]; then
-    echo "hold:    ignored: $Q/hold has no valid 'until' line ('night-queue release' removes it)"
+    echo "hold:    ignored: $Q/hold has no valid 'until' line ('$PROG release' removes it)"
   fi
   read_history
   for f in "$Q"/running/*.sh; do
@@ -1584,6 +1645,56 @@ cmd_status() {
   fi
 }
 
+# put_command: this script as $BIN_DIR/idle-queue. Renamed into place, since a runner or a waiter may be reading the old
+# one.
+put_command() {
+  local src dst="$BIN_DIR/idle-queue"
+  src=$(realpath -- "${BASH_SOURCE[0]}")
+  if [ "$src" != "$(realpath -m -- "$dst")" ]; then cp --remove-destination -- "$src" "$dst.new" && chmod 0755 "$dst.new" && mv -- "$dst.new" "$dst"; fi
+}
+# write_units <PATH for the jobs, % doubled>: the service and the timer, from the settings
+write_units() {
+  local s e start=$NQ_START stop=$NQ_STOP dst="$BIN_DIR/idle-queue"
+  s=$(tod "$start"); e=$(tod "$stop")
+  # Without an idle check the runner ends itself at the stop time; the timeout is only a backstop, with an hour for a
+  # DST night and 15 min spare. With one, the runner stays up (it runs jobs whenever the machine is idle).
+  local limit=$(( (e - s + 86400) % 86400 + 3600 + 900 ))s what="$start-$stop"
+  if idle_on; then limit=infinity what="$start-$stop and whenever the machine is idle"; fi
+  {
+    echo "[Unit]"
+    echo "Description=idle-queue runner: queued jobs one at a time, $what (idle-queue status)"
+    echo "[Service]"
+    echo "Type=oneshot"
+    echo "ExecStart=\"${dst//%/%%}\" run"
+    echo "Environment=\"IDLE_QUEUE_CONFIG=${CONFIG//%/%%}\""
+    echo "Environment=\"NIGHT_QUEUE_CONFIG=${CONFIG//%/%%}\""     # the old name, for what jobs run
+    echo "Environment=\"PATH=$1\""
+    echo "TimeoutStartSec=$limit"
+    # a stopped runner first stops its job (TERM, then KILL after NQ_KILL_AFTER_S): don't kill the runner before that
+    echo "TimeoutStopSec=$(( 10#$NQ_KILL_AFTER_S + 30 ))s"
+    echo "Nice=$NQ_NICE"
+    if [ -n "$NQ_MEMORY_MAX" ]; then echo "MemoryMax=$NQ_MEMORY_MAX"; fi
+  } > "$SYSTEMD_DIR/$UNIT.service"
+  {
+    echo "[Unit]"
+    if idle_on; then
+      echo "Description=Start the idle-queue runner after boot, at $start, and a minute after it stops for any reason"
+    else
+      echo "Description=Start the idle-queue runner at $start, and after boot (it does nothing outside the window)"
+    fi
+    echo "[Timer]"
+    echo "OnCalendar=*-*-* $start"
+    echo "OnStartupSec=2min"
+    # with an idle check the runner is meant to be up all the time: this starts it again after a crash, a kill or a
+    # restart that failed
+    if idle_on; then echo "OnUnitInactiveSec=1min"; fi
+    echo "Persistent=true"
+    echo "AccuracySec=1s"
+    echo "[Install]"
+    echo "WantedBy=timers.target"
+  } > "$SYSTEMD_DIR/$UNIT.timer"
+}
+
 cmd_install() {
   local enable=1 start=$NQ_START stop=$NQ_STOP dir=$NQ_DIR policy=$NQ_POLICY mem=$NQ_MEMORY_MAX nice=$NQ_NICE
   local check=$NQ_IDLE_CHECK settle=$NQ_IDLE_SETTLE_S had_check=$NQ_IDLE_CHECK
@@ -1602,6 +1713,8 @@ cmd_install() {
       *) die "install: unknown option $1" ;;
     esac
   done
+  # a second queue beside the one under the old name would run its jobs at the same time as that one
+  if old_install; then die "install: this machine has the queue under its old name, night-queue: run '$(realpath -- "${BASH_SOURCE[0]}") migrate' first (it keeps the settings, the jobs and the logs)"; fi
   NQ_START=$start NQ_STOP=$stop NQ_NICE=$nice NQ_IDLE_CHECK=$check NQ_IDLE_SETTLE_S=$settle
   check_settings
   [[ -z $mem || $mem =~ ^[0-9]+[KMGT]?$ ]] || die "install: --memory-max is a size like 40G"
@@ -1613,12 +1726,10 @@ cmd_install() {
     if [ "$CHECK_RC" = 0 ]; then echo "idle check: idle now (${CHECK_REASON:-no reason given})"
     else echo "idle check: busy now ($CHECK_REASON)"; fi
   fi
-  local s e
-  s=$(tod "$start"); e=$(tod "$stop")
   dir=$(realpath -m -- "$dir")
   mkdir -p "$(dirname -- "$CONFIG")" "$dir" "$BIN_DIR" "$SYSTEMD_DIR"
   {
-    echo "# night-queue settings, written by 'night-queue install' (run it again to change them; it keeps the rest,"
+    echo "# idle-queue settings, written by 'idle-queue install' (run it again to change them; it keeps the rest,"
     echo "# including hand edits to the ones after NQ_IDLE_SETTLE_S: times in seconds, and NQ_JOB_SCOPE auto or off)"
     printf 'NQ_DIR=%q\nNQ_START=%q\nNQ_STOP=%q\nNQ_POLICY=%q\nNQ_MEMORY_MAX=%q\nNQ_NICE=%q\n' \
       "$dir" "$start" "$stop" "$policy" "$mem" "$nice"
@@ -1629,48 +1740,12 @@ cmd_install() {
     printf 'NQ_PREEMPT_KILL_AFTER_S=%q\nNQ_IDLE_LOG_S=%q\nNQ_JOB_SCOPE=%q\n' "$NQ_PREEMPT_KILL_AFTER_S" "$NQ_IDLE_LOG_S" \
       "$NQ_JOB_SCOPE"
   } > "$CONFIG"
-  local src dst
-  src=$(realpath -- "${BASH_SOURCE[0]}")
-  dst="$BIN_DIR/night-queue"
-  if [ "$src" != "$(realpath -m -- "$dst")" ]; then cp -- "$src" "$dst.new" && chmod 0755 "$dst.new" && mv -- "$dst.new" "$dst"; fi
-  # Without an idle check the runner ends itself at the stop time; the timeout is only a backstop, with an hour for a
-  # DST night and 15 min spare. With one, the runner stays up (it runs jobs whenever the machine is idle).
-  local limit=$(( (e - s + 86400) % 86400 + 3600 + 900 ))s esc_path=${PATH//%/%%} what="$start-$stop"
-  if idle_on; then limit=infinity what="$start-$stop and whenever the machine is idle"; fi
-  {
-    echo "[Unit]"
-    echo "Description=night-queue runner: queued jobs one at a time, $what (night-queue status)"
-    echo "[Service]"
-    echo "Type=oneshot"
-    echo "ExecStart=\"${dst//%/%%}\" run"
-    echo "Environment=\"NIGHT_QUEUE_CONFIG=${CONFIG//%/%%}\""
-    echo "Environment=\"PATH=$esc_path\""
-    echo "TimeoutStartSec=$limit"
-    # a stopped runner first stops its job (TERM, then KILL after NQ_KILL_AFTER_S): don't kill the runner before that
-    echo "TimeoutStopSec=$(( 10#$NQ_KILL_AFTER_S + 30 ))s"
-    echo "Nice=$nice"
-    if [ -n "$mem" ]; then echo "MemoryMax=$mem"; fi
-  } > "$SYSTEMD_DIR/$UNIT.service"
-  {
-    echo "[Unit]"
-    if idle_on; then
-      echo "Description=Start the night-queue runner after boot, at $start, and a minute after it stops for any reason"
-    else
-      echo "Description=Start the night-queue runner at $start, and after boot (it does nothing outside the window)"
-    fi
-    echo "[Timer]"
-    echo "OnCalendar=*-*-* $start"
-    echo "OnStartupSec=2min"
-    # with an idle check the runner is meant to be up all the time: this starts it again after a crash, a kill or a
-    # restart that failed
-    if idle_on; then echo "OnUnitInactiveSec=1min"; fi
-    echo "Persistent=true"
-    echo "AccuracySec=1s"
-    echo "[Install]"
-    echo "WantedBy=timers.target"
-  } > "$SYSTEMD_DIR/$UNIT.timer"
+  put_command
+  local esc_path=${PATH//%/%%}
+  NQ_MEMORY_MAX=$mem
+  write_units "$esc_path"
   echo "settings: $CONFIG (queue $dir; window $start-$stop${policy:+; policy: $policy}${mem:+; MemoryMax $mem}${check:+; idle check: $check, settle $(span "$settle")})"
-  echo "command:  $dst"
+  echo "command:  $BIN_DIR/idle-queue"
   echo "units:    $SYSTEMD_DIR/$UNIT.service, $UNIT.timer"
   if [ "$enable" = 1 ]; then
     systemctl --user daemon-reload
@@ -1696,27 +1771,323 @@ cmd_install() {
       echo "  to keep one to the window, cancel it and add it again with --night-only"
     fi
   fi
-  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "note: $BIN_DIR is not on PATH; call $dst by its full path" ;; esac
+  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "note: $BIN_DIR is not on PATH; call $BIN_DIR/idle-queue by its full path" ;; esac
+}
+
+# Moving an install from the old name, night-queue, to idle-queue. The machine may be in use: agents wait for queued jobs
+# with the old command, and their scripts and logs name the old folder. So:
+# - no job may be running, and none can start meanwhile: migrate holds the runner's lock from before its first change to
+#   after its last. It stops nothing.
+# - every step replaces one thing in one go (a rename) and leaves something that works. A move that is cut short leaves
+#   one queue with all its jobs, and a timer that runs them; running migrate again does the rest.
+# - the old names stay, as links to the new ones: the command, the folder, the settings file and the units.
+# - the old command, settings and units are kept in <queue>/before-idle-queue, for migrate --undo.
+
+# plain <path>: a file of its own, not a link
+plain() { [ -f "$1" ] && [ ! -L "$1" ]; }
+# old_command: the installed command is this tool from before 2.0.0
+old_command() { plain "$BIN_DIR/night-queue" && grep -q '^PROG=night-queue$' -- "$BIN_DIR/night-queue"; }
+# The settings file and the folder under both names. One whose path has neither name keeps its place, so both are the same.
+names() {
+  OLD_C=$CONFIG NEW_C=$CONFIG OLD_D=$Q NEW_D=$Q
+  case $CONFIG in
+    */night-queue/config) NEW_C="${CONFIG%/night-queue/config}/idle-queue/config" ;;
+    */idle-queue/config) OLD_C="${CONFIG%/idle-queue/config}/night-queue/config" ;;
+  esac
+  case $Q in
+    */night-queue) NEW_D="${Q%/*}/idle-queue" ;;
+    */idle-queue) OLD_D="${Q%/*}/night-queue" ;;
+  esac
+}
+# old_install: something of an install still goes by the old name
+old_install() {
+  names
+  { [ "$OLD_C" != "$NEW_C" ] && [ -f "$OLD_C" ] && [ ! "$OLD_C" -ef "$NEW_C" ]; } \
+    || { [ "$OLD_D" != "$NEW_D" ] && [ -d "$OLD_D" ] && [ ! "$OLD_D" -ef "$NEW_D" ]; } \
+    || plain "$SYSTEMD_DIR/$OLD_UNIT.service" || plain "$SYSTEMD_DIR/$OLD_UNIT.timer" || old_command
+}
+# make_link <target> <path>: make <path> a link to it in one step, whatever file or link was there. (A <path>.new that a
+# move cut short left may be a link itself, so nothing is ever written into one: it is removed first, here and below.)
+make_link() { rm -f -- "$2.new" && ln -s -- "$1" "$2.new" && mv -fT -- "$2.new" "$2"; }
+# swap <a> <b>: exchange two names in one step, so that neither is missing at any moment (GNU mv 9.5+, or python where
+# the C library has renameat2)
+swap() {
+  mv --exchange -T -- "$1" "$2" 2>/dev/null && return 0
+  python3 -I -c 'import ctypes, os, sys
+a, b = map(os.fsencode, sys.argv[1:])
+sys.exit(ctypes.CDLL(None).renameat2(-100, a, -100, b, 2) != 0)' "$1" "$2" 2>/dev/null
+}
+# move_dir: the folder under its new name, and the old name a link to it. A waiter takes a job whose file is gone for one
+# that left the queue, so the old name must lead there at every moment: the link is made under the new name (where it
+# points to itself), and then the two change places.
+move_dir() {
+  make_link "${NEW_D##*/}" "$NEW_D"
+  if swap "$OLD_D" "$NEW_D"; then return 0; fi
+  # no such exchange here (some network filesystems, a mount point): the folder stays, and the new name is the link
+  make_link "${OLD_D##*/}" "$NEW_D"
+  echo "names can't be exchanged in one step here, so the folder stays $OLD_D, and $NEW_D is a link to it"
+}
+# move_config <queue folder>: the settings under their new name, with that folder in them, and the old name a link
+move_config() {
+  local to
+  to=$(realpath -m -- "$NEW_C")
+  if [ "$OLD_C" != "$NEW_C" ]; then to=$NEW_C; mkdir -p "${to%/*}"; fi
+  cp -p --remove-destination -- "$OLD_C" "$to.new"                                 # (its permissions)
+  NEW_DIR=$(printf %q "$1") awk '
+    /^[ \t]*(export[ \t]+)?NQ_DIR=/ { if (!done) print "NQ_DIR=" ENVIRON["NEW_DIR"]; done = 1; next }
+    /^#/ { gsub(/night-queue/, "idle-queue") }
+    { print }
+    END { if (!done) print "NQ_DIR=" ENVIRON["NEW_DIR"] }' "$OLD_C" > "$to.new"
+  # shellcheck disable=SC1090
+  [ "$(. "$to.new" > /dev/null; echo "$NQ_DIR")" = "$1" ] || die "migrate: could not rewrite the settings in $OLD_C"
+  mv -fT -- "$to.new" "$to"
+  if [ "$OLD_C" != "$NEW_C" ]; then make_link "$NEW_C" "$OLD_C"; fi
+}
+# timer_state <unit>: "enabled" if the service manager has that timer enabled from this install's unit file; "no" if it
+# doesn't, or has a timer of that name from elsewhere, which is not this install's to touch. Fails without an answer.
+timer_state() {
+  local at state
+  [ -f "$SYSTEMD_DIR/$1.timer" ] || { echo no; return 0; }
+  at=$(timeout 15 systemctl --user show -p FragmentPath --value "$1.timer" 2>/dev/null) || return 1
+  if [ -z "$at" ] || [ ! "$at" -ef "$SYSTEMD_DIR/$1.timer" ]; then echo no; return 0; fi
+  state=$(timeout 15 systemctl --user is-enabled "$1.timer" 2>/dev/null) || true
+  case $state in enabled*) echo enabled ;; "") return 1 ;; *) echo no ;; esac
+}
+# service_ends <unit>: wait for that service to end. With the lock held, a runner it may still have ends by itself: it
+# tries for the lock for 10 s.
+service_ends() {
+  local till
+  mono; till=$(( MONO + 3000 ))
+  while [[ $(systemctl --user show -p ActiveState --value "$1.service" 2>/dev/null || true) =~ ^(active|activating|deactivating)$ ]]; do
+    mono
+    [ "$MONO" -lt "$till" ] || die "migrate: $1.service doesn't end ('systemctl --user status $1.service' shows it)"
+    sleep 0.5
+  done
+}
+# move_units <enabled or no>: the new timer is on before the old one goes off
+move_units() {
+  local old="$SYSTEMD_DIR/$OLD_UNIT" new="$SYSTEMD_DIR/$UNIT" path="" x
+  if plain "$old.service"; then path=$(sed -n 's/^Environment="PATH=\(.*\)"$/\1/p' "$old.service" | tail -n 1); fi
+  write_units "${path:-${PATH//%/%%}}"
+  for x in service timer; do                                      # what someone added beside the units
+    if [ -d "$old.$x.d" ] && [ ! -e "$new.$x.d" ]; then mv -T -- "$old.$x.d" "$new.$x.d"; fi
+  done
+  if [ "$1" = enabled ]; then
+    systemctl --user daemon-reload
+    systemctl --user enable --now "$UNIT.timer"
+    if plain "$old.timer"; then systemctl --user disable --now "$OLD_UNIT.timer"; fi
+    service_ends "$OLD_UNIT"
+  fi
+  for x in service timer; do make_link "$UNIT.$x" "$old.$x"; done
+  if [ "$1" = enabled ]; then systemctl --user daemon-reload; fi
+}
+# keep_old: the old command, settings and units as they were before the first try, for --undo
+keep_old() {
+  local keep="$Q/before-idle-queue" f
+  [ ! -e "$keep" ] || return 0
+  rm -rf -- "$keep.new"
+  mkdir -- "$keep.new"
+  for f in "$BIN_DIR/night-queue" "$OLD_C" "$SYSTEMD_DIR/$OLD_UNIT.service" "$SYSTEMD_DIR/$OLD_UNIT.timer"; do
+    if [ -f "$f" ]; then cp -p -- "$f" "$keep.new/"; fi
+  done
+  mv -T -- "$keep.new" "$keep"
+}
+# refuse_running: die if a job is running (or what one left is, see set_aside)
+refuse_running() {
+  local f busy=""
+  for f in "$Q"/running/*.sh "$Q"/running/*.left; do
+    if [ -e "$f" ]; then f=${f##*/}; busy="${busy:+$busy, }${f%.sh}"; fi
+  done
+  [ -z "$busy" ] || die "migrate: $(oneline "$busy") is running. Nothing was changed. For a gap between two jobs, hold the queue ('$PROG hold --until HH:MM --owner WHO --reason TEXT': the job runs on, nothing new starts), run this again once the job has ended, then '$PROG release'"
+}
+# refuse_alive: with the lock held, what is in running/ is from a runner that died. The record of such a job names it by
+# the old folder, so after the move no runner could stop what is left of it.
+refuse_alive() {
+  local f b boot mark unit cg
+  for f in "$Q"/running/*.sh "$Q"/running/*.left; do
+    [ -e "$f" ] || continue
+    b=${f##*/}
+    if [[ $b == *.sh ]]; then b=${b%.sh}; aim_rec "$b"
+    else
+      b=${b%.left} boot="" mark="" unit="" cg=""
+      read -r boot mark unit cg < <(start_of "$f" 4096) || true
+      [ "$boot" = "$(boot_id)" ] || continue
+      aim "$b" "${unit#-}" "${cg#-}" "" "" "$mark"
+    fi
+    if job_left || { ! target_ok && [ -n "$REFUSED_SELF" ]; }; then
+      die "migrate: $(oneline "$b") still has processes, though its runner is gone. Nothing was changed. The next runner stops them; run this again after that"
+    fi
+  done
+}
+# take_lock: hold the runner's lock (fd 9), so that no job can start. A runner with an idle check lets go of it between
+# two jobs when its settings file changes, to start anew; the one it starts then finds the lock taken, and ends.
+take_lock() {
+  local pid limit=$(( NQ_POLL_S + NQ_IDLE_POLL_S + NQ_IDLE_TIMEOUT_S + 30 ))
+  exec 9>>"$Q/.lock"
+  if flock -w 2 9; then return 0; fi                              # (`add` and `status` take it for a moment)
+  refuse_running
+  idle_on || die "migrate: a runner is up, and without an idle check it stays up until the window ends ($NQ_STOP). Nothing was changed; run this again then"
+  touch -c -- "$OLD_C" "$NEW_C"                                   # (after a try cut short it may go by either)
+  echo "waiting for the runner to let go of the queue (up to ${limit}s)"
+  flock -w "$limit" 9 & pid=$!
+  while job_alive "$pid"; do
+    ( refuse_running ) || { kill_child "$pid"; exit 2; }
+    sleep 0.2 9>&-
+  done
+  wait "$pid" || die "migrate: the runner didn't let go of the queue in ${limit}s. Nothing was changed; run this again"
+}
+
+# restore <kept file> <path>: put a kept file back in one step, also where there is a link now
+restore() { cp -p --remove-destination -- "$1" "$2.new" && mv -fT -- "$2.new" "$2"; }
+# undo_migrate: back to the old version, from a whole migration or one cut short: the old command, settings and units as
+# they were. The folder keeps its new name and the old one leads to it, and the new command stays: it goes by the old
+# settings then. As in migrate, each step leaves something that works, and no name is missing at any moment.
+undo_migrate() {
+  local keep="$Q/before-idle-queue" on="" x
+  names
+  if [ ! -d "$keep" ]; then
+    echo "nothing to undo: $keep is not there (nothing was migrated, or it is all undone)"
+    if plain "$SYSTEMD_DIR/$OLD_UNIT.timer"; then start_runner "$OLD_UNIT"; fi      # (an --undo cut short at its very end)
+    return 0
+  fi
+  for x in "$UNIT" "$OLD_UNIT"; do
+    case $(timer_state "$x") in enabled) on=1 ;; "") die "migrate: the service manager doesn't answer (systemctl --user). Nothing was changed; run this again" ;; esac
+  done
+  take_lock
+  refuse_alive
+  trap 'echo "migrate --undo stopped before its end. No job is lost and the queue still works; run it again to finish" >&2' EXIT
+  if [ -f "$keep/night-queue" ]; then restore "$keep/night-queue" "$BIN_DIR/night-queue"; fi
+  if [ -f "$keep/${OLD_C##*/}" ]; then
+    restore "$keep/${OLD_C##*/}" "$OLD_C"
+    # the new name leads to the old file now. Were it removed, a command or a runner that had just picked it would find no
+    # settings, go by the defaults, and so use another queue. (A move cut short before it was made needs no link.)
+    if [ "$OLD_C" != "$NEW_C" ]; then
+      if [ -f "$NEW_C" ]; then make_link "$OLD_C" "$NEW_C"; else rm -f -- "$NEW_C.new"; fi
+    fi
+  fi
+  if [ -f "$keep/$OLD_UNIT.timer" ] && [ -f "$keep/$OLD_UNIT.service" ]; then
+    for x in service timer; do
+      restore "$keep/$OLD_UNIT.$x" "$SYSTEMD_DIR/$OLD_UNIT.$x"
+      if [ -d "$SYSTEMD_DIR/$UNIT.$x.d" ] && [ ! -e "$SYSTEMD_DIR/$OLD_UNIT.$x.d" ]; then
+        mv -T -- "$SYSTEMD_DIR/$UNIT.$x.d" "$SYSTEMD_DIR/$OLD_UNIT.$x.d"
+      fi
+    done
+    if [ -n "$on" ]; then
+      systemctl --user daemon-reload
+      systemctl --user enable --now "$OLD_UNIT.timer"
+      if [ -f "$SYSTEMD_DIR/$UNIT.timer" ]; then systemctl --user disable --now "$UNIT.timer"; fi
+      service_ends "$UNIT"
+    fi
+    rm -f -- "$SYSTEMD_DIR/$UNIT.timer" "$SYSTEMD_DIR/$UNIT.service"
+    if [ -n "$on" ]; then systemctl --user daemon-reload; fi
+  fi
+  mv -T -- "$keep" "$keep.new" && rm -rf -- "$keep.new"          # (a later migrate keeps what is there then)
+  trap - EXIT
+  log "migrate --undo: back to the night-queue from before"
+  exec 9>&-
+  echo "back to the night-queue from before: its command, settings and units. The queue is in $Q, and $OLD_D leads there."
+  start_runner "$OLD_UNIT"
+}
+
+cmd_migrate() {
+  check_settings
+  Q=${Q%/}
+  if [ "${1:-}" = --undo ] && [ $# -eq 1 ]; then undo_migrate; return 0; fi
+  [ $# -eq 0 ] || die "migrate takes no argument but --undo"
+  local enabled=no from=$Q x
+  if ! old_install; then
+    if [ -x "$BIN_DIR/idle-queue" ]; then echo "nothing to migrate: the queue here has its new name ($Q)"; start_runner "$UNIT"
+    else echo "nothing to migrate: no night-queue is installed here ('idle-queue install' sets a queue up)"; fi
+    return 0
+  fi
+  # what can't work is found before anything changes
+  if [ -e "$OLD_D" ] && [ -e "$NEW_D" ] && [ ! "$OLD_D" -ef "$NEW_D" ]; then
+    die "migrate: $OLD_D and $NEW_D both exist, as two queues. Nothing was changed; move one of them away first"
+  fi
+  # (after a try cut short, it may be the new timer that is on)
+  for x in "$OLD_UNIT" "$UNIT"; do
+    x=$(timer_state "$x") || die "migrate: the service manager doesn't answer (systemctl --user). Nothing was changed; run this again"
+    if [ "$x" = enabled ]; then enabled=enabled; fi
+  done
+  mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
+  ensure_dirs
+  take_lock
+  refuse_alive
+  trap 'echo "migrate stopped before its end. No job is lost and the queue still works; run it again to finish" >&2' EXIT
+  keep_old
+  put_command
+  # 1. the folder. The old command, settings and units go on working through the link.
+  if [ "$OLD_D" != "$NEW_D" ]; then
+    if [ ! -e "$OLD_D" ]; then make_link "${NEW_D##*/}" "$OLD_D"
+    elif [ ! "$OLD_D" -ef "$NEW_D" ]; then move_dir; fi
+  fi
+  Q=$(realpath -- "$NEW_D")
+  [ -d "$Q/queue" ] && [ "$Q" -ef "$OLD_D" ] || die "migrate: $OLD_D and $NEW_D should both lead to the queue, and don't"
+  # 2. the settings. From here on both names read the new file.
+  # (after an --undo the new name is a link to the old file: the other way round from here on)
+  if [ -f "$OLD_C" ] && { [ ! "$OLD_C" -ef "$NEW_C" ] || [ "$NQ_DIR" != "$Q" ] || { [ -L "$NEW_C" ] && plain "$OLD_C"; }; }; then
+    move_config "$Q"
+  fi
+  CONFIG=$NEW_C NQ_DIR=$Q
+  # 3. the units
+  if plain "$SYSTEMD_DIR/$OLD_UNIT.timer" || plain "$SYSTEMD_DIR/$OLD_UNIT.service"; then move_units "$enabled"; fi
+  # 4. the old command, unless something else has its name
+  if old_command || [ ! -e "$BIN_DIR/night-queue" ]; then make_link idle-queue "$BIN_DIR/night-queue"; fi
+  trap - EXIT
+  log "migrated: night-queue is now idle-queue $VERSION (the queue was $from, and is $Q)"
+  exec 9>&-
+  echo "night-queue is now idle-queue $VERSION. The old names still work, as links to the new ones."
+  echo "command:  $BIN_DIR/idle-queue"
+  echo "queue:    $Q ($(queued | tr -cd '\000' | wc -c) job(s) queued); $OLD_D leads there"
+  if [ -f "$CONFIG" ]; then echo "settings: $CONFIG"; fi
+  echo "kept:     $Q/before-idle-queue (the old command, settings and units, for 'idle-queue migrate --undo')"
+  if idle_on; then
+    echo "note: the idle check now sees a job's cgroup end in idle-queue-job-<...>.scope, not night-queue-job-<...>.scope. If $NQ_IDLE_CHECK goes by that name, it must know the new one, or it takes a job's own load for someone else's"
+  fi
+  start_runner "$UNIT"
+}
+# start_runner <unit>: start the runner now, if this install's timer is on, and say whether it is up
+start_runner() {
+  local state t till
+  if [ "$(timer_state "$1" || true)" != enabled ]; then
+    echo "timer:    not on; 'idle-queue install' turns it on"
+    return 0
+  fi
+  systemctl --user daemon-reload                                  # (a try that was cut short may not have got to it)
+  systemctl --user start --no-block "$1.service"
+  read -r state t <<<"$(window "$(date +%s)")"
+  if ! idle_on && [ "$state" = out ]; then echo "timer:    on; the runner starts $(when "$t")"; return 0; fi
+  mono; till=$(( MONO + 2000 ))
+  until runner_up; do
+    mono
+    if [ "$MONO" -ge "$till" ]; then echo "timer:    on, but the runner isn't up yet ('systemctl --user status $1.service' shows why)"; return 0; fi
+    sleep 0.5
+    systemctl --user start --no-block "$1.service"              # one that had waited too long for the lock ended
+  done
+  echo "timer:    on; the runner is up"
 }
 
 cmd_uninstall() {
   [ $# -eq 0 ] || die "uninstall takes no arguments"
+  if old_install; then die "uninstall: the queue here still has its old name: use 'night-queue uninstall', or migrate it first"; fi
   systemctl --user disable --now "$UNIT.timer" 2>/dev/null || true
   rm -f -- "$SYSTEMD_DIR/$UNIT.timer" "$SYSTEMD_DIR/$UNIT.service"
+  local x
+  for x in timer service; do if [ -L "$SYSTEMD_DIR/$OLD_UNIT.$x" ]; then rm -f -- "$SYSTEMD_DIR/$OLD_UNIT.$x"; fi; done
   systemctl --user daemon-reload 2>/dev/null || true
   echo "removed the timer and service; a runner that is running finishes its window"
   if idle_on && runner_up; then
-    echo "with the idle check set, the runner stays up: 'systemctl --user stop $UNIT.service' stops it, and the job it runs (recorded lost)"
+    echo "with the idle check set, the runner stays up: 'systemctl --user stop $SHOWN_UNIT.service' stops it, and the job it runs (recorded lost)"
   fi
-  echo "kept: $CONFIG, $BIN_DIR/night-queue and the queue in $Q"
+  echo "kept: $CONFIG, $BIN_DIR/idle-queue and the queue in $Q"
 }
 
-usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'"; s/^  idle-queue/  $PROG/"; }
 
 case ${1:-help} in
-  add | wait | cancel | hold | release | status | window | run | install | uninstall) sub=$1; shift; "cmd_$sub" "$@" ;;
+  add | wait | cancel | hold | release | status | window | run | install | migrate | uninstall) sub=$1; shift; "cmd_$sub" "$@" ;;
   where) echo "$Q" ;;
-  version | --version) echo "night-queue $VERSION" ;;
+  version | --version) echo "$PROG $VERSION" ;;
   help | -h | --help) usage ;;
-  *) die "unknown command '$1' (night-queue help)" ;;
+  *) die "unknown command '$1' ($PROG help)" ;;
 esac

@@ -1,0 +1,19 @@
+{
+  "name": "idle-queue",
+  "version": "2.0.0",
+  "description": "One shared job queue for the agents on a Linux machine (needs systemd): jobs run one at a time in a nightly window and, with an idle check, by day too whenever nobody needs the machine; a job stops when the window ends or someone needs the machine, and the agent that queued it is woken when it finishes, so it can queue a follow-up at once. Called night-queue before 2.0.0.",
+  "author": {
+    "name": "Cole Wendrowski"
+  },
+  "repository": "https://github.com/blobspire/agent-skills",
+  "homepage": "https://github.com/blobspire/agent-skills/tree/main/plugins/idle-queue",
+  "license": "MIT",
+  "keywords": [
+    "scheduling",
+    "shared-machine",
+    "gpu",
+    "agents",
+    "overnight",
+    "idle-time"
+  ]
+}
