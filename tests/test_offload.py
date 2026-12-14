@@ -329,6 +329,27 @@ class Helpers(Case):
         self.assertEqual(mine.stat().st_mode & 0o777, 0o400)
         self.assertTrue((self.repo / "calc.py").exists())
 
+    def test_what_cannot_be_deleted_is_said(self) -> None:
+        real = subprocess.run
+        self.addCleanup(setattr, offload.subprocess, "run", real)
+        self.addCleanup(setattr, offload.shutil, "rmtree", offload.shutil.rmtree)
+        offload.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "busy")
+        offload.shutil.rmtree = lambda *a, **k: (_ for _ in ()).throw(OSError("busy"))
+        with self.assertRaisesRegex(OSError, "can't delete .*busy"):
+            offload.remove(self.repo)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_deleting_changes_nothing_of_a_shared_file(self) -> None:
+        mine, top = self.tmp / "mine", self.tmp / "top"
+        mine.write_text("x")
+        subprocess.run(["chmod", "+a", "everyone deny execute", str(mine)], check=True)
+        top.mkdir()
+        os.link(mine, top / "f")
+        top.chmod(0o500)
+        offload.remove(top)
+        self.assertFalse(top.exists())
+        self.assertIn("deny execute", subprocess.run(["ls", "-le", str(mine)], capture_output=True, text=True).stdout)
+
     def test_an_old_job_that_cannot_be_deleted(self) -> None:
         jobs = self.tmp / "jobs"
         for name in ("a", "b"):
@@ -814,6 +835,55 @@ class Clone(Case):
         self.assertIn("vendored/", r["notes"][1])
 
 
+    def test_a_submodule_in_an_ignored_folder(self) -> None:
+        for name in ("sub", "inner"):
+            subprocess.run(["git", "init", "-q", str(self.tmp / name)], check=True)
+            (self.tmp / name / "dep.py").write_text(f"F = '{name}'\n")
+            subprocess.run(["git", "add", "-A"], cwd=self.tmp / name, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "x"], cwd=self.tmp / name, check=True)
+        self.write(".gitignore", "lib/\n")
+        for origin in (None, str(self.tmp / "elsewhere/repo.git")):
+            if origin:
+                (self.tmp / "elsewhere").mkdir()
+                os.rename(self.tmp / "sub", self.tmp / "elsewhere/sub")
+                self.git("remote", "add", "origin", origin)
+            else:
+                self.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "-f", "../sub", "lib/foo")
+                self.commit("submodule")
+            setup = "git -c protocol.file.allow=always submodule --quiet update --init"
+            code, r, text = self.job("implement", [Implement.GOOD], "--setup", setup, "--check", "grep sub lib/foo/dep.py")
+            self.assertEqual((code, r["files"]), (0, ["M\tcalc.py"]), text)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_names_that_this_disk_cannot_tell_apart(self) -> None:
+        self.write("include/config.h", "lower\n")
+        self.git("add", "-A")
+        blob = self.git("hash-object", "-w", "calc.py").strip()
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},include/Config.h")
+        self.git("commit", "-q", "-m", "twins")
+        code, r, text = self.job("implement", [Implement.GOOD], "--head", "HEAD")
+        self.assertEqual(code, 2, text)
+        self.assertIn("include/Config.h, include/config.h. Run this on Linux", r["error"])
+        code, r, text = self.job("review", [report()], "--head", "HEAD", "--base", "HEAD~1")
+        self.assertEqual(code, 0, text)
+        self.assertIn("only one of them", r["notes"][0])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_accents_stay_as_they_are_written(self) -> None:
+        self.write("caf\u00e9.txt", "one code point\n")
+        self.write("cafe\u0301s.txt", "two code points\n")
+        step = "open('nai\\u0308ve.txt', 'w').write('x')"
+        code, r, text = self.job("implement", [step])
+        self.assertEqual((code, r["files"]), (0, ["A\tnai\u0308ve.txt"]), text)
+
+    def test_a_long_path_of_the_owners(self) -> None:
+        room = offload.LONGEST_PATH - len(str(self.tmp))
+        name = "/".join(["a" * 40] * (room // 41)) + "/code.py"
+        self.write(name, "x = 1\n")
+        self.commit("deep")
+        code, r, text = self.job("implement", [f"assert os.path.exists({name!r})\n" + Implement.GOOD])
+        self.assertEqual((code, r["files"], r.get("notes")), (0, ["M\tcalc.py"], None), text)
+
     def test_submodules_that_setup_fills(self) -> None:
         sub = self.tmp / "sub"
         subprocess.run(["git", "init", "-q", str(sub)], check=True)
@@ -899,7 +969,8 @@ class Review(Case):
                      "echo x > deps/new", "chmod 755 deps/sub/ro; rm -rf deps", "rm deps/a; mkdir deps/a; touch deps/a/x",
                      "rm deps/link; echo right > deps/link", "chmod 000 deps/sub deps/a", "mv deps old; ln -s /usr deps",
                      "chmod 755 deps/sub/ro; rm -rf deps/sub; echo x > deps/sub", "mkfifo deps/pipe",
-                     "rm deps/link; mkdir deps/link; touch deps/link/x"):
+                     "rm deps/link; mkdir deps/link; touch deps/link/x",
+                     "chmod 755 deps/sub/ro; rm deps/sub/ro/c; chmod 555 deps/sub/ro"):
             step = f"subprocess.run(['bash', '-c', {harm!r}], check=True)\n" + report(
                 {"confidence": "proven", "repro": f"{show}; {harm}"}, {"title": "2", "confidence": "proven", "repro": show})
             code, r, text = self.job("review", [step], "--setup", setup)
@@ -910,9 +981,23 @@ class Review(Case):
     def test_dates_of_dependencies_are_kept(self) -> None:
         self.write(".gitignore", "deps/\n")
         step = "open('deps/a', 'w').write('wrong')\n" + report(
-            {"confidence": "proven", "repro": "python3 -c 'import os; print(int(os.stat(\"deps/a\").st_mtime))'"})
-        code, r, text = self.job("review", [step], "--setup", "mkdir deps; TZ=UTC touch -t 200001010000 deps/a")
-        self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "946684800"), text)
+            {"confidence": "proven", "repro": "python3 -c 'import os; print(*(int(os.stat(f).st_mtime) for f in (\"deps/a\", \"deps/b\")))'"})
+        code, r, text = self.job("review", [step], "--setup", "mkdir deps; TZ=UTC touch -t 200001010000 deps/a deps/b")
+        self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "946684800 946684800"), text)
+
+    def test_what_setup_built_is_not_out_of_date(self) -> None:
+        self.write(".gitignore", "build/\n")
+        self.write("a.c", "one\n")
+        self.write("b.c", "one\n")
+        setup = "mkdir build; touch -t 202001010000 a.c b.c; touch -t 202001020000 build/a.o build/b.o"
+        show = "for f in a b; do test $f.c -nt build/$f.o && echo $f is newer; done; echo end"
+        step = f"out = subprocess.run(['bash', '-c', {show!r}], capture_output=True, text=True).stdout\n" \
+               "assert out == 'end\\n', out\n"
+        code, r, text = self.job("review", [step + report({"confidence": "proven", "repro": show})], "--setup", setup)
+        self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "end"), text)
+        edit = "open('a.c', 'w').write('two\\n'); open('build/a.o', 'w').write('two')"
+        code, r, text = self.job("implement", [step + edit], "--setup", setup, "--check", show)
+        self.assertEqual((code, r["check"]["output"], r["files"]), (0, "a is newer\nend", ["M\ta.c"]), text)
 
     def test_links_to_the_owners_folders(self) -> None:
         """An environment that --setup only links to is the owner's. Its permissions and content must not change."""
@@ -947,16 +1032,17 @@ class Review(Case):
         self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "right\nright"), text)
 
     def test_repositories_that_setup_cloned(self) -> None:
-        setup = "git init -q dep && cd dep && printf '*.so\\n' > .gitignore && echo right | tee lib.so src.py && " \
-                "mkdir -p locked && touch locked/x.so && chmod 500 locked"
+        setup = "git init -q dep && git init -q dep/inner && cd dep && printf '*.so\\n' > .gitignore && " \
+                "echo right | tee lib.so src.py inner/a.py && mkdir -p locked && touch locked/x.so && chmod 500 locked ."
         step = "open('dep/lib.so', 'w').write('wrong'); open('dep/src.py', 'w').write('wrong')\n" + report(
             {"confidence": "proven", "repro": "cat dep/lib.so dep/src.py"})
         code, r, text = self.job("review", [step], "--setup", setup)
-        self.assertEqual((code, r["findings"][0]["rerun"]["output"]), (0, "right\nright"), text)
+        self.assertEqual((code, r["findings"][0]["rerun"]["output"], r.get("notes")), (0, "right\nright", None), text)
 
     def test_folders_that_are_locked_or_empty_after_setup(self) -> None:
         self.write(".gitignore", "deps/\n")
-        setup = "mkdir -p deps/ro data/out; echo right > deps/ro/a; chmod 555 deps/ro deps"
+        setup = "mkdir -p deps/ro data/out pkg/deps; echo right > deps/ro/a; touch pkg/code pkg/deps/a; " \
+                "chmod 555 deps/ro deps pkg"
         step = "assert not os.access('deps', os.W_OK); os.rmdir('data/out'); os.rmdir('data'); " \
                f"os.symlink({str(self.tmp)!r}, 'data')\n" + report(
                    {"confidence": "proven", "repro": "cat deps/ro/a; test -w deps || echo locked; ls -d data/out"})
@@ -1046,7 +1132,8 @@ class Review(Case):
         second = {"title": "second", "confidence": "proven", "repro": "echo fine"}
         for repro in ("mkdir ro; touch ro/x; chmod 555 ro", "touch .git/index.lock", "rm -rf .git; git init -q fixture",
                       "touch f; chmod 000 f", "mkfifo pipe",
-                      *(["mkdir d; touch d/f; chflags uchg d/f d"] if sys.platform == "darwin" else [])):
+                      *(["mkdir d; touch d/f; chflags uchg d/f d", "mkdir d; touch d/f; chmod +a 'everyone deny list' d"]
+                        if sys.platform == "darwin" else [])):
             step = f"subprocess.run(['bash', '-c', {repro!r}], check=True)\n"
             step += report({"confidence": "proven", "repro": repro}, second)
             code, r, text = self.job("review", [step])
@@ -1268,12 +1355,8 @@ class Implement(Case):
 
     def test_a_hanging_check_leaves_time_for_the_agent(self) -> None:
         check = "grep -q two calc.py || { echo waiting; sleep 600; }"
-        one = "open('calc.py', 'a').write('# one\\n')"
-        two = "assert 'waiting' in prompt and 'still running' in prompt, prompt; open('calc.py', 'a').write('# two\\n')"
-        brief = "STEPS=" + json.dumps([one, two])
-        code, r, text = self.run_it("implement", "--repo", str(self.repo), "--brief", brief, "--minutes", "0.5", "--check",
-                                    check, env={"OFFLOAD_CHECK_SECONDS": "2"})
-        self.assertEqual((code, r["rounds"], r["check"]["passed_before_the_change"]), (0, 2, False), text)
+        code, r, text = self.job("implement", ["open('calc.py', 'a').write('# two\\n')"], "--minutes", "0.2", "--check", check)
+        self.assertEqual((code, r["check"]["passed_before_the_change"]), (0, None), text)
         self.assertIn("stopped at a quarter of the time", r["notes"][0])
 
     def test_the_extras_stay_out_whatever_the_agent_does_to_gitignore(self) -> None:
@@ -1293,6 +1376,7 @@ class Implement(Case):
             os.mkdir("locked"); open("locked/new.py", "w").write("x = 1\\n"); open("bare.py", "w").write("x = 1\\n")
             os.chmod("bare.py", 0)
             if sys.platform == "darwin": subprocess.run(["chflags", "uchg", "locked/new.py", "bare.py"], check=True)
+            if sys.platform == "darwin": subprocess.run(["chmod", "+a", "everyone deny list", "locked"], check=True)
             os.chmod("locked", 0)
             """
         code, r, text = self.job("implement", [step], "--check", "cat locked/new.py bare.py")
@@ -1311,9 +1395,22 @@ class Implement(Case):
         offload_min = {"OFFLOAD_CHECK_SECONDS": "2"}
         brief = "STEPS=" + json.dumps([self.GOOD])
         code, r, _ = self.run_it("implement", "--repo", str(self.repo), "--brief", brief, "--minutes", "0.1", "--check",
-                                 "grep -q triple calc.py && sleep 60", "--rounds", "0", env=offload_min)
+                                 "grep -q triple calc.py && sleep 60", env=offload_min)
         self.assertEqual(code, 124)
         self.assertIn("triple", Path(r["patch"]).read_text())
+
+    def test_a_slow_check_gets_its_time(self) -> None:
+        brief = "STEPS=" + json.dumps([self.GOOD + " "])
+        code, r, text = self.run_it("implement", "--repo", str(self.repo), "--brief", brief, "--minutes", "0.2", "--check",
+                                    "sleep 6; grep triple calc.py", env={"OFFLOAD_CHECK_SECONDS": "1"})
+        self.assertEqual((code, r["check"]["passed_before_the_change"]), (0, None), text)
+
+    def test_dependencies_that_were_not_installed(self) -> None:
+        self.write("pyproject.toml", "[project]\nname = 'x'\n")
+        step = "open('pyproject.toml', 'a').write('dependencies = [\"no-such\"]\\n')"
+        code, r, text = self.job("implement", [step], "--check", "true")
+        self.assertEqual(code, 0, text)
+        self.assertIn("the patch changes pyproject.toml, and nothing was installed", r["notes"][0])
 
     def test_files_shared_by_hard_links_are_the_agents_own(self) -> None:
         shared = self.tmp / "shared"
@@ -1529,6 +1626,17 @@ class Processes(Case):
         r = json.loads(out)
         self.assertEqual((p.returncode, r["checked"]), (0, ["all"]))
         self.assertFalse((Path(r["job"]) / "store.git").exists())
+
+    def test_a_last_cleanup_that_fails(self) -> None:
+        (self.tmp / "config.json").write_text(json.dumps(self.cfg))
+        self.write("calc.py", "def double(x):\n    return x\n")
+        source = SCRIPT.read_text().replace("                remove(d)\n", "                raise OSError('it is stuck')\n")
+        self.assertIn("it is stuck", source)
+        (self.tmp / "offload").write_text(source)
+        p = subprocess.run([sys.executable, str(self.tmp / "offload"), "review", "--repo", str(self.repo), "--brief",
+                            "STEPS=" + json.dumps([report()])], env=self.env, capture_output=True, text=True)
+        self.assertEqual((p.returncode, json.loads(p.stdout)["checked"]), (0, ["all"]), p.stderr)
+        self.assertIn("it is stuck", p.stderr)
 
     def test_setup_is_stopped_too(self) -> None:
         self.write("calc.py", "def double(x):\n    return x\n")

@@ -60,16 +60,19 @@ Write the brief for someone who has never seen the project: the files to touch, 
 what is out of scope, and what done looks like. `--check` is the gate. The tool runs it after the agent stops, on a new
 copy of the repo with the patch applied, and sends a failure back up to `--rounds` times (default 2). What `--setup`
 installed is put back as it was first, so a change the agent made there can't make the check pass. The check also runs
-once before the agent starts, for a quarter of the time at most, so it may hang when that is the bug to fix.
+once before the agent starts, for a quarter of `--minutes` at most. Give a check that could hang a time limit of its
+own: after the agent it may use up all the time that is left.
 
 The result names a `patch`. Read it before you apply it (`git apply <patch>`), then run the checks in your own tree:
-- `check.passed_before_the_change: true` means the check proves nothing about the new behaviour;
+- `check.passed_before_the_change: true` means the check proves nothing about the new behaviour (`null`: it was stopped
+  before it could tell);
 - a note that lines were removed from existing tests means the gate may have been weakened;
 - a note about files git ignores names what the agent made or changed that can't be in a patch;
 - a note that `--setup` changed the same files means the patch has those changes too, such as a lock file's;
 - a note that the patch lacks files that `--setup` made or changed means the check passed with them in place. If the new
   code needs them (a dependency added to `pyproject.toml`, a generated module), make the same change in your tree, or
-  the patch won't work there.
+  the patch won't work there;
+- a note that the patch changes `pyproject.toml` or the like means nobody has installed from it yet, so do that first.
 
 You sign off on the change as if you wrote it.
 

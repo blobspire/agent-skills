@@ -79,6 +79,8 @@ SEVERITIES = ("blocking", "major", "minor")
 OTHER_SCALES = {"critical": "blocking", "blocker": "blocking", "high": "major", "important": "major", "medium": "major",
                 "moderate": "major", "low": "minor", "trivial": "minor", "nit": "minor", "info": "minor"}
 NOT_SECRET = re.compile(r"\.(example|sample|template)$", re.I)
+MANIFEST = re.compile(r"(^|/)(pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.txt|uv\.lock|poetry\.lock|package(-lock)?\.json"
+                      r"|pnpm-lock\.yaml|yarn\.lock|Cargo\.(toml|lock)|package\.xml)$")
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)(test_[^/]*|[^/]*(_test|\.test|\.spec)\.[^/]+|conftest\.py)$")
 CACHE = re.compile(r"(^|/)(__pycache__|\.[a-z]+_cache|\.cache|\.DS_Store|\.coverage|.*\.pyc|.*\.egg-info)(/|$)")
 # Read-only for the agent, when present. Toolchains only: nothing here holds credentials.
@@ -598,6 +600,8 @@ class Job:
         self.kept: dict[str, tuple] = {}  # every path of the extras, with what shows whether it was changed
         self.roots: set[str] = set()  # the files and folders at the top of the extras
         self.empty: list[str] = []  # empty folders that --setup made, which git can't hold either
+        self.dates: dict[str, int] = {}  # when the files were last changed as --setup left them
+        self.deep: set[str] = set()  # what the owner's code has that is deeper than LONGEST_PATH
         self.policy, self.check_policy = self.dir / "sandbox", self.dir / "sandbox-check"
         self.events = self.dir / "events.jsonl"
         self.session = ""
@@ -660,10 +664,18 @@ class Job:
         if head is None:
             tree = self.working_tree(src, commit)
         self.parent = commit
+        self.origin = src  # what git itself goes by when there is no remote
+        with contextlib.suppress(Stop):
+            self.origin = one("remote", "get-url", "origin")
         self.people = [line for line in source_git(src, "cat-file", "commit", commit).split(b"\n\n", 1)[0].split(b"\n")
                        if line.startswith((b"author ", b"committer "))]
         self.tree = tree  # the owner's code, which a patch must apply to
         self.begin(tree)
+        if (self.repo / ".GIT").exists() and (twins := self.twins()):
+            why = f"this disk can't hold names that differ only in upper and lower case: {some(twins)}"
+            if self.mode == "implement":  # the patch would delete one of them
+                raise Stop(USAGE, f"{why}. Run this on Linux")
+            self.notes.append(f"{why}. The job's copy has only one of them")
         if (self.repo / ".gitmodules").exists():
             self.notes.append("submodules are empty in the job's copy, unless --setup filled them")
         attributes = self.repo / ".gitattributes"
@@ -683,6 +695,14 @@ class Job:
             if not diff:
                 raise Stop(USAGE, f"nothing to review: no changes since {base} ({self.base[:10]})")
             (self.dir / "change.diff").write_bytes(diff)
+
+    def twins(self) -> list[str]:
+        """The files and folders in the index whose names differ only in case from another's."""
+        found: dict[str, set[str]] = {}
+        for name in self.listed():
+            for p in (PurePosixPath(name), *PurePosixPath(name).parents):
+                found.setdefault(str(p).casefold(), set()).add(str(p))
+        return sorted(n for same in found.values() if len(same) > 1 for n in same)
 
     def working_tree(self, src: str, commit: str) -> str:
         """The tree of `src`'s files as they are now. Uses a copy of its index and writes objects to store.git."""
@@ -732,6 +752,8 @@ class Job:
             [f"tree {tree}\nparent {self.parent}".encode(), *self.people, b"", b"The state this job starts from\n"],
         )).decode().strip()
         self.fresh(tree)
+        self.deep = {str(p) for n in self.listed() if len(os.fsencode(self.repo / n)) > LONGEST_PATH
+                     for p in (PurePosixPath(n), *PurePosixPath(n).parents)}
 
     def own(self, folder: Path) -> str:
         """`folder`, after checking that the agent didn't put a link in its place. The sandbox prevents that, and the
@@ -758,6 +780,10 @@ class Job:
             (self.repo / name).mkdir(parents=True, exist_ok=True)
         self.git("read-tree", tree)
         self.git("checkout-index", "-a", "-f", "-q")
+        changed = set(self.names(self.start_tree, tree)) if self.dates else set()
+        for name, date in self.dates.items():  # or what --setup built would look out of date, and be built again
+            if name not in changed:
+                os.utime(self.repo / name, ns=(date, date), follow_symlinks=False)
         mine = self.repo / ".git"
         self.plain_git("init", "-q", "--template=", "-b", "work", f"--object-format={self.format}")
         for d in ("objects/info", "info"):
@@ -786,7 +812,7 @@ class Job:
                 if e.name == ".git":
                     remove(Path(e.path))
                     self.notes.append(f"{rel} was made a git repository of its own; its files are taken as ordinary ones")
-                elif len(os.fsencode(e.path)) > LONGEST_PATH:
+                elif len(os.fsencode(e.path)) > LONGEST_PATH and name not in self.deep:
                     remove(Path(e.path))
                     self.notes.append(f"left out what is very deep in {name[:60]}…")
                 elif stat.S_ISDIR(mode):
@@ -802,6 +828,10 @@ class Job:
         ignored = {n.rstrip("/"): n for n in self.ignored()}
         outside = [n for name, n in ignored.items() if name not in self.roots and not within(name, self.roots)]
         let_in = [r for r in self.in_place() if r not in ignored and not within(r, set(ignored))]  # by a new .gitignore
+        with contextlib.suppress(Stop):  # git refuses to exclude what it ignores, such as a submodule in an ignored folder
+            hidden = lines_z(self.git("check-ignore", "--no-index", "-z", "--stdin", data=b"".join(
+                os.fsencode(r) + b"\0" for r in let_in)))
+            let_in = [r for r in let_in if r not in hidden]
         self.git("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", data=b".\0" + b"".join(
             b":(exclude,literal)" + os.fsencode(r) + b"\0" for r in let_in))
         listed = self.listed()
@@ -874,6 +904,7 @@ class Job:
             if not nested:
                 break
             for repository in nested:  # git doesn't say what is ignored in there as long as it is one
+                unlock(str(repository.parent), 0o700)
                 remove(repository)
         self.roots = {n.rstrip("/") for n in self.ignored()} | set(self.filled_submodules())
         self.empty = [n for n in self.empty if not within(n + "x", self.roots)]
@@ -946,14 +977,21 @@ class Job:
     def setup(self, command: str) -> None:
         """Install dependencies in the copy, outside the sandbox: this needs the network and the real caches."""
         say(f"setup: {command}")
+        # For submodules with a relative URL. The agent gets a new .git, without it.
+        self.plain_git("config", "remote.origin.url", self.origin)
+        env = {**base_env(), "HOME": str(HOME)}
+        if "SSH_AUTH_SOCK" in os.environ:
+            env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
         with open(self.dir / "setup.log", "wb") as log:
-            code = self.execute(["bash", "-c", command], log, log, {**base_env(), "HOME": str(HOME)}, self.left())
+            code = self.execute(["bash", "-c", command], log, log, env, self.left())
         if code is None:
             raise Stop(TIMED_OUT, f"--setup ran out of time; log: {self.dir}/setup.log")
         if code:
             raise Stop(USAGE, f"--setup failed (exit {code}): {tail(self.dir / 'setup.log', 1500)}")
         self.keep_extras()
-        self.begin(self.work_tree()[0])
+        tree = self.work_tree()[0]
+        self.dates = {n: os.lstat(self.repo / n).st_mtime_ns for n, kind in self.listed().items() if kind != "160000"}
+        self.begin(tree)
 
     # ---------------------------------------------------------------- running things
 
@@ -1207,8 +1245,9 @@ def remove(path: Path) -> None:
     # link to one of the owner's.
     unlocked = ["-type", "d", "!", "-perm", "-700", "-execdir", "chmod", "u+rwx", "{}", ";"]
     if sys.platform == "darwin":
-        unlocked = ["(", "!", "-flags", "+uchg,uappnd", "-o", "-execdir", "chflags", "-h", "nouchg,nouappnd", "{}", ";", ")",
-                    "(", "!", "-acl", "-o", "-type", "l", "-o", "-execdir", "/bin/chmod", "-N", "{}", ";", ")", *unlocked]
+        flags = "! -flags +uchg,uappnd -o -execdir chflags -h nouchg,nouappnd {} ;"
+        acl = "! -acl -o ! -type d -links +1 -o -type l -o -execdir /bin/chmod -N {} ;"
+        unlocked = ["(", *flags.split(), ")", "(", *acl.split(), ")", *unlocked]
     for cmd in (["find", f"./{path.name}", *unlocked], ["rm", "-rf", f"./{path.name}"]):
         p = subprocess.run(cmd, cwd=path.parent, env=base_env(), capture_output=True, text=True, errors="replace")
     if os.path.lexists(path):
@@ -1473,7 +1512,8 @@ def implement(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dic
     # What the agent is to fix may be that the check hangs, so this run can't have all the time.
     before = job.shell(a.check, "check-before", time.monotonic() + job.left() / 4) if a.check else None
     if before and before.get("out_of_time"):
-        job.notes.append("--check was stopped at a quarter of the time when it ran before the change")
+        job.notes.append("--check was stopped at a quarter of the time when it ran before the change, so whether it passed "
+                         "then is unknown")
     start = job.start_tree
     if before:
         job.fresh(start)  # without what the check wrote
@@ -1497,12 +1537,8 @@ def implement(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dic
             if not a.check or tree == start:
                 break
             job.fresh(tree)
-            last, until = rounds > a.rounds, job.overtime()
-            if not last:  # a check that hangs now must leave time to fix that
-                known = 0 if before.get("out_of_time") else 3 * before["seconds"]
-                until = min(until, time.monotonic() + max(CHECK_SECONDS, job.left() / 2, known))
-            check = job.shell(a.check, f"check-{rounds}", until)
-            if check["exit"] == 0 or last or job.left() < min(30, CHECK_SECONDS):
+            check = job.shell(a.check, f"check-{rounds}", job.overtime())
+            if check["exit"] == 0 or rounds > a.rounds or job.left() < 30:
                 break
             rounds += 1
             job.fresh(tree)
@@ -1527,6 +1563,9 @@ def implement(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dic
     gone = {name.lower(): name for kind, name in zip(changed[::2], changed[1::2]) if kind == "D"}
     if cased := [f"{gone[n.lower()]} to {n}" for k, n in zip(changed[::2], changed[1::2]) if k == "A" and n.lower() in gone]:
         job.notes.append(f"`git apply` fails on macOS for a name that changes only in case; use `git mv` first: {some(cased)}")
+    if manifests := [n for n in changed[1::2] if MANIFEST.search(n)]:
+        job.notes.append(f"the patch changes {some(manifests)}, and nothing was installed from that: the job has no network. "
+                         "Install it in your tree, and run the check there")
     weaker = []
     for entry in lines_z(job.diff(job.tree, mine, "--numstat", "-z")):
         _, removed, name = entry.split("\t", 2)
@@ -1537,7 +1576,8 @@ def implement(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dic
     if stopped:
         return job.result(error=f"unfinished, the patch is partial: {stopped}", **result), stopped.code
     if check and before:
-        result["check"] = {**check, "passed_before_the_change": before["exit"] == 0}
+        result["check"] = {**check, "passed_before_the_change":
+                           None if before.get("out_of_time") else before["exit"] == 0}
         if check.get("out_of_time"):
             return job.result(error="--check ran out of time", **result), TIMED_OUT
     return job.result(**result), CHECK_FAILED if check and check["exit"] else OK
