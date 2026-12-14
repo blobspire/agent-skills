@@ -101,7 +101,9 @@ The copy has only what git would commit, so there is no virtual environment or `
 
 A result with an `error` and also findings, a patch or an answer is unfinished work: use what is there, and don't
 count the job as done. The agent never gets more than `--minutes`, but the tool gives its own reruns and checks at
-least 5 minutes after that if they need it.
+least 5 minutes after that if they need it. A reviewer that is still working when a fifth of the time is left (5 minutes
+at most) is told to write down what it has, and so is an agent answering a question about a repo. A note says so: what
+it reports counts, but it didn't look at everything.
 
 `offload doctor` checks the sandbox, the route, the key and the models. `offload jobs` lists recent jobs. Each job's
 folder (`job` in the result) keeps the prompts, the agent's full transcript and the logs for 14 days.

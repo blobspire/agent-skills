@@ -1088,18 +1088,30 @@ class Job:
             "agents": {"title": {"disabled": True}},
         }, indent=1))
 
-    def agent(self, prompt: str) -> str:
+    def agent(self, prompt: str, hurry: str = "") -> str:
         """Send one message to the job's session (the first one starts it) and return the agent's last words. Some
-        models stop in the middle of a task with an empty message; those are told to go on."""
-        for _ in range(3):
-            if words := self.message(prompt):
-                return words
-            prompt = "You stopped before you finished. Go on from where you were, and finish the task as it was asked."
+        models stop in the middle of a task with an empty message; those are told to go on. An agent can't tell how
+        much time has passed, so with `hurry` it is stopped shortly before the time is up and gets that message."""
+        keep = min(300.0, self.left() / 5) if hurry else 0.0
+        try:
+            for _ in range(3):
+                if words := self.message(prompt, self.left() - keep):
+                    return words
+                prompt = "You stopped before you finished. Go on from where you were, and finish the task as it was asked."
+        except Stop as late:
+            if late.code != TIMED_OUT or not hurry or not self.session:
+                raise
+            self.notes.append("the agent was still working when its time was nearly up, so it was told to finish with what "
+                              "it had. With more --minutes it may find more")
+            try:
+                return self.agent(hurry)
+            except Stop:
+                raise late
         raise Stop(NO_RESULT, "the agent kept ending without an answer")
 
-    def message(self, prompt: str) -> str:
+    def message(self, prompt: str, seconds: float) -> str:
         assert self.relay
-        if self.left() <= 0:
+        if seconds <= 0:
             raise Stop(TIMED_OUT, "the agent ran out of time")
         env = {**self.env(self.home, self.tmp), "OPENCODE_CONFIG": str(self.dir / "opencode.json"),
                "OFFLOAD_TOKEN": self.relay.token, "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
@@ -1117,7 +1129,7 @@ class Job:
             whole.write_text(prompt, errors="replace")
             prompt = f"Read {whole} in full: it is your task."
         with open(self.events, "ab") as out, open(self.dir / "stderr.log", "ab") as err:
-            code = self.execute(sandbox_command(self.policy, [*cmd, "--", prompt]), out, err, env, self.left())
+            code = self.execute(sandbox_command(self.policy, [*cmd, "--", prompt]), out, err, env, seconds)
         texts, error = [], ""
         with open(self.events, "rb") as f:
             f.seek(start)
@@ -1350,6 +1362,10 @@ How to work:
 Finish by replying with a short summary: what you changed, any decision the task left open and how you settled it, and
 anything that is not done."""
 
+REVIEW_HURRY = """Your time is nearly up, so you were stopped. Don't investigate any further. Write your report to
+{report} now, in the form you were given, from what you know already: every defect you found, with the confidence you
+have in it, and under "not_checked" what you didn't get to. Then reply with one line: how many findings you reported."""
+
 ASK = """Answer this question about the repository you are in. Don't change it.
 
 {task}
@@ -1357,6 +1373,9 @@ ASK = """Answer this question about the repository you are in. Don't change it.
 {rules}
 Look at the code, and run it where that settles the question. Reply with the answer itself: short, specific, with
 file:line references, and saying plainly what you are unsure of."""
+
+ASK_HURRY = """Your time is nearly up, so you were stopped. Don't look any further. Reply now with your answer, from what
+you know already, and say plainly what you didn't get to check."""
 
 
 def brief_text(value: str | None) -> str:
@@ -1463,7 +1482,8 @@ def review(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, 
     say(f"reviewing {files} files with {job.model}; job {job.dir}")
     stopped, usable = None, {"findings": []}
     try:
-        job.agent(REVIEW.format(diff=job.dir / "change.diff", rules=rules, focus=focus, report=report))
+        job.agent(REVIEW.format(diff=job.dir / "change.diff", rules=rules, focus=focus, report=report),
+                  REVIEW_HURRY.format(report=report))
         found, problem, usable = check_findings(report)
         if found is None:
             job.agent(f"Your report can't be used: {problem}. Write it again to {report}, in exactly the form asked for, "
@@ -1615,7 +1635,7 @@ def ask(a: argparse.Namespace, cfg: dict, api: Api, job: Job) -> tuple[dict, int
         job.start_relay(api, a.max_requests)
         job.write_sandbox(a.allow_read)
         rules = RULES.format(minutes=int(job.left() // 60), tmp=job.tmp, out=job.out, brief="")
-        return job.result(answer=job.agent(ASK.format(task=task, rules=rules))), OK
+        return job.result(answer=job.agent(ASK.format(task=task, rules=rules), ASK_HURRY)), OK
     room = cfg["models"][job.model].get("context", 128_000) * 2  # characters: about half the context
     if len(given) > room:
         job.notes.append(f"only the last {room} of {len(given)} input characters were sent")

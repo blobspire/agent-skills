@@ -1196,6 +1196,24 @@ class Review(Case):
         self.assertEqual((code, [f["title"] for f in r["findings"]]), (124, ["good"]))
         self.assertEqual(r["findings"][0]["rerun"]["output"], "seen")
 
+    def test_a_slow_agent_is_told_to_finish_in_time(self) -> None:
+        late = "assert 'nearly up' in prompt and report in prompt, prompt\n"
+        code, r, text = self.job("review", ["time.sleep(60)", late + report({"title": "known"})], "--minutes", "0.2")
+        self.assertEqual((code, [f["title"] for f in r["findings"]]), (0, ["known"]), text)
+        self.assertIn("more --minutes", r["notes"][0])
+        # What it wrote before counts when it can't finish either, and why it ended stays the time.
+        for last in ("time.sleep(60)", "sys.exit(1)"):
+            code, r, text = self.job("review", [report({"title": "early"}) + "\ntime.sleep(60)", last], "--minutes", "0.1")
+            self.assertEqual((code, r["findings"][0]["title"]), (124, "early"), text)
+            self.assertLess(r["minutes"], 0.2)
+        # One that is done in time hears nothing of it.
+        code, r, text = self.job("review", [report()], "--minutes", "0.2")
+        self.assertEqual((code, r.get("notes")), (0, None), text)
+
+        steps = ["time.sleep(60)", "assert 'nearly up' in prompt; say = 'probably line 3'"]
+        code, r, text = self.run_it("ask", "why?\nSTEPS=" + json.dumps(steps), "--repo", str(self.repo), "--minutes", "0.1")
+        self.assertEqual((code, r["answer"]), (0, "probably line 3"), text)
+
     def test_an_api_failure_is_not_blamed_on_the_agent(self) -> None:
         self.api.replies = [400]
         code, r, _ = self.job("review", ["call()"])
