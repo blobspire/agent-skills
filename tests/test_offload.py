@@ -1283,8 +1283,8 @@ class Implement(Case):
                                  "mkdir 'lib [a]' lib $'lib\\nb'; touch 'lib [a]/x' lib/y $'lib\\nb/z'")
         self.assertEqual((code, r["files"]), (0, ["D\t.gitignore", "M\tcalc.py"]), text)
         step = "open('.gitignore', 'a').write('!/lib\\n'); open('lib/new', 'w').close()\n" + self.GOOD
-        code, r, text = self.job("implement", [step], "--setup", "mkdir lib; touch lib/y; git init -q lib/src; cd lib/src; "
-                                 "git commit -q --allow-empty -m x")
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(self.tmp / "src")], check=True)
+        code, r, text = self.job("implement", [step], "--setup", f"mkdir lib; touch lib/y; cp -R {self.tmp}/src lib/src")
         self.assertEqual((code, r["files"]), (0, ["M\t.gitignore", "M\tcalc.py"]), text)
         self.assertIn("lib/new", r["notes"][0])
 
