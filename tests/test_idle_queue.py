@@ -1416,6 +1416,15 @@ class IdleQueue(unittest.TestCase):
         self.assertIn(f"the service manager has the environment of {name}", self.log())
         self.stop(runner)
 
+    @staticmethod
+    def stop_cause(stop: Path) -> str:
+        """The cause running/<job>.stop gives ("planned" until a stop begins), or "" while there is none to read."""
+        try:
+            f = text(stop).split()
+        except (FileNotFoundError, AssertionError):
+            return ""
+        return f[2] if len(f) > 2 else ""
+
     def silent_manager(self) -> Path:
         """Put a stand-in for systemctl on the PATH, which doesn't answer while the returned file exists."""
         silent, fake = self.tmp / "silent", self.tmp / "fakebin"
@@ -1533,7 +1542,9 @@ class IdleQueue(unittest.TestCase):
         name = self.add("late", f"trap '' TERM\necho $$ > {main}\nexec setsid sleep 600\n", "--max-runtime", "8")
         runner = self.start("run")
         self.child_pid(main)
-        time.sleep(4)
+        # busy only once the deadline has begun its stop: a busy result before it preempts this --no-pause job
+        stop = self.q / "running" / f"{name}.stop"
+        self.wait_until(lambda: self.stop_cause(stop) == "deadline", 30, "no stop at its deadline")
         self.set_machine("busy")
         self.wait_for_log(f"end {name} rc 137 at-max-runtime", 60)
         self.assertEqual(self.log().count(f"{name} is already stopping at its deadline"), 1, self.log())
@@ -2020,7 +2031,8 @@ class IdleQueue(unittest.TestCase):
         self.idle_setup(settle=60, check=str(chk), log_every=60)
         self.add("waits", "echo never\n")
         runner = self.start("run")
-        self.wait_until(lambda: flip.exists() and int(text(flip)) >= 6, 20, "the check did not run 6 times")
+        self.wait_until(lambda: flip.exists() and int(text(flip).strip() or 0) >= 6, 20,  # (read mid-write: empty)
+                        "the check did not run 6 times")
         self.stop(runner)
         self.assertEqual(self.log().count("idle check: busy") + self.log().count("idle check: idle"), 1, self.log())
         self.assertEqual(self.log().count("if it stays idle"), 1, self.log())
@@ -3168,6 +3180,10 @@ class IdleQueue(unittest.TestCase):
                                    '$NQ_QUICK_POLL_S|$NQ_RESUME_AFTER_S|$NQ_OOM_SCORE_ADJ"', "_", str(self.cfg)],
                                   check=True, capture_output=True, text=True).stdout.strip()
 
+        self.meminfo = self.tmp / "meminfo"                         # (a machine with 64 GiB, whatever this one has:
+        self.set_mem(30)                                            # 8G + 34G is refused on a smaller one)
+        with self.cfg.open("a") as f:
+            f.write(f"NQ_MEMINFO={self.meminfo}\n")
         r = self.nq("install", "--start", "00:00", "--stop", "07:50", "--dir", str(self.q), "--idle-check", str(stub),
                     "--idle-quick-check", f"{stub} --quick", "--mem-keep", "8G", "--mem-default", "34G", "--no-enable")
         self.assertIn("quick check: idle now (all quiet)", r.stdout)
@@ -3183,10 +3199,6 @@ class IdleQueue(unittest.TestCase):
         unknown = self.tmp / "old-check"                            # a check that doesn't know --quick
         unknown.write_text("#!/bin/sh\necho 'error: unrecognized arguments: --quick' >&2; exit 2\n")
         unknown.chmod(0o755)
-        self.meminfo = self.tmp / "meminfo"                         # (a machine with 64 GiB)
-        self.set_mem(30)
-        with self.cfg.open("a") as f:
-            f.write(f"NQ_MEMINFO={self.meminfo}\n")
         for bad, why in ((["--mem-keep", "8X"], "NQ_MEM_KEEP is a size"), (["--mem-default", "0"], "NQ_MEM_DEFAULT"),
                          (["--idle-quick-check", "/nonexistent/quick"], "could not run"),
                          (["--idle-check", "", "--idle-quick-check", str(stub)], "needs an idle check"),
