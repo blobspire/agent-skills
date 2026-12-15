@@ -945,9 +945,9 @@ class IdleQueue(unittest.TestCase):
         self.checks = self.tmp / "checks.log"
         stub = self.tmp / "idle-check"
         stub.write_text("#!/bin/bash\n"
-                        f'echo "$(date +%s) mark=${{IDLE_QUEUE_RUNNING_MARK:-}} own=${{IDLE_QUEUE_JOB_MARK:-}} '
+                        f'echo "$(date +%s) paused=${{IDLE_QUEUE_PAUSED_S:-}} memkeep=${{IDLE_QUEUE_MEM_KEEP:-}} '
+                        f'mark=${{IDLE_QUEUE_RUNNING_MARK:-}} own=${{IDLE_QUEUE_JOB_MARK:-}} '
                         f'job=${{IDLE_QUEUE_JOB:-}} pgid=${{IDLE_QUEUE_JOB_PGID:-}} '
-                        f'paused=${{IDLE_QUEUE_PAUSED_S:-}} memkeep=${{IDLE_QUEUE_MEM_KEEP:-}} '
                         f'cg=${{IDLE_QUEUE_JOB_CGROUP:-}}" >> {self.checks}\n'
                         f's=$(cat {self.machine})\n'
                         'case $s in\n'
@@ -2149,7 +2149,7 @@ class IdleQueue(unittest.TestCase):
         self.assertNotIn(f"end {name}", log)
         self.assertNotIn(f"preempted {name}", log)
         self.assertTrue((self.q / "running" / f"{name}.sh").exists())
-        self.assertRegex(text(self.checks), rf"job={name} pgid=\d+ paused=[1-9]")   # the check is told how long
+        self.assertRegex(text(self.checks), rf"paused=[1-9]\d* .* job={name} ")   # the check is told how long
         self.assertRegex(self.nq("status").stdout,
                          rf"running: {name} \(.*\) \[paused since \d\d:\d\d \(someone is at the robot\)\]")
         self.set_machine("idle")
