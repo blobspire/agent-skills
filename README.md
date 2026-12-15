@@ -81,8 +81,10 @@ It runs jobs by day too, whenever the machine is idle, so its old name was misle
   nobody is logged in). Its `install` adds a systemd user timer that runs queued jobs every night, so the skill tells
   the agent to ask the machine's owner first; the owner picks the window, a one-line policy for what the spare time
   is for, and optionally an idle check: a command, written for that machine, that says whether anyone needs it, so
-  jobs also run by day while it is free. Jobs run in priority order; packing short jobs into the gap before a known
-  busy time (duration-aware backfill) is a possible later addition.
+  jobs also run by day while it is free. A busy machine pauses a job (SIGSTOP) rather than ending it, unless it was
+  added with `--no-pause`. Jobs run in priority order, except that, with a memory floor set, a job that fits in memory
+  goes before one that doesn't; packing short jobs into the gap before a known busy time (duration-aware backfill) is
+  a possible later addition.
 - **offload** needs an OpenAI-compatible API that streams and supports tool calls, git, Python 3.10+, and Linux 6.12+
   or macOS. It downloads OpenCode (about 120 MB). It sends the code of the repos you allow to that API, so its config
   lists them. The work is a weaker model's: the skill tells your agent what to check.

@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_idle_queue as base  # noqa: E402
 
 IQ = base.NQ
+NEW = re.search(r"(?m)^VERSION=([0-9.]+)$", IQ.read_text())[1]            # the version these tests build on
 # night-queue 1.2.0 and 1.2.1, or an installed copy to test with instead
 OLD = {"1.2.0": "f3a1d66", "1.2.1": "33ae6d1"}
 OLD_COPY = os.environ.get("IDLE_QUEUE_TEST_OLD")
@@ -247,7 +248,8 @@ class Machine:
             rel = str(p.relative_to(self.home))
             if p.is_symlink():
                 out[rel] = "-> " + os.readlink(p)
-            elif p.is_file() and p.name not in ("idle", "runner.log", ".lock", ".hold.lock") and ".idle" not in p.name:
+            elif (p.is_file() and p.name not in ("idle", "runner.log", ".lock", ".hold.lock") and ".idle" not in p.name
+                  and not p.name.startswith(".runner")):     # (rewritten by a runner that starts anew)
                 out[rel] = p.read_text()
         return out
 
@@ -329,8 +331,10 @@ class Migrate(unittest.TestCase):
                 now = m.run(m.cmd, "status")
                 jobs = [ln for ln in status.splitlines() if ln.startswith(("queued:", "hold:", "policy:", "window:"))]
                 self.assertEqual(len(jobs), 6)
-                self.assertEqual([ln for ln in now.stdout.splitlines() if ln.startswith(("queued:", "hold:", "policy:",
-                                                                                        "window:"))], jobs)
+                after = [ln for ln in now.stdout.splitlines() if ln.startswith(("queued:", "hold:", "policy:", "window:"))]
+                # the same, but jobs from before 2.1.0 are stopped, never paused, when the machine gets busy
+                self.assertEqual([ln.replace(" [no-pause]", "") for ln in after], jobs)
+                self.assertTrue(all(ln.endswith(" [no-pause]") for ln in after if ln.startswith("queued:")), after)
                 self.assertEqual({n: (m.old / "queue" / f"{n}.sh").read_text() for n in (b, c, d)}, files)
                 self.assertTrue(all(w.poll() is None for n, w in waiters.items() if n != a))
                 self.assertIn("ended rc 0 (ok)", m.run(m.cmd, "wait", early).stdout)       # a job from before
@@ -343,7 +347,7 @@ class Migrate(unittest.TestCase):
                 self.assertEqual((mode, job, where), ("idle", b, str(m.new)))
                 self.assertLess(abs(int(end) - time.time() - 3600), 60)
                 self.assertTrue((m.old / "queue" / f"{d}.sh").exists())
-                self.assertIn("runner up (idle-queue 2.0.0)", m.log())
+                self.assertIn(f"runner up (idle-queue {NEW})", m.log())
                 self.assertIn(f"runner up (night-queue {version})", m.log())
                 self.assertEqual(len(list((m.new / "done").iterdir())), 4)
 
@@ -445,7 +449,7 @@ class Migrate(unittest.TestCase):
         new_cfg.replace(m.home / "c")                             # as a restore by hand would: gone here, back there
         m.cfg.unlink()
         (m.home / "c").replace(m.cfg)
-        m.wait_for("runner up (idle-queue 2.0.0)")
+        m.wait_for(f"runner up (idle-queue {NEW})")
         runner.terminate()
         runner.communicate(timeout=30)
         m.cfg.unlink()
@@ -471,6 +475,9 @@ class Migrate(unittest.TestCase):
                 break
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("Nothing was changed", r.stderr)
+            # a try takes about 2 s, two of the jobs' cycles of about 1 s: without this, every try could come at the
+            # same point of a job's run, and the jobs could all end before one came between two of them
+            time.sleep(0.15)
         left = int(re.search(r"\((\d+) job\(s\) queued\)", r.stdout)[1])
         self.assertGreater(left, 0, "the jobs had all ended by then, so this showed nothing")
         for i, w in waiters.items():
