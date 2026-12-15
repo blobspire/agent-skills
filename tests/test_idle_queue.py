@@ -2664,7 +2664,11 @@ class StopTargets(unittest.TestCase):
     def test_a_stop_continues_what_is_paused_right_after_its_term(self) -> None:
         for paused in (True, False):
             with self.subTest(paused=paused):
-                other = subprocess.Popen(["sleep", "8"], start_new_session=True)
+                # (killed whatever the test finds: a stopped process would outlive it, and hold any pipe it has)
+                other = subprocess.Popen(["sleep", "8"], start_new_session=True, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(other.wait)
+                self.addCleanup(other.kill)
                 if paused:
                     os.kill(other.pid, signal.SIGSTOP)
                     for _ in range(50):
@@ -2679,8 +2683,6 @@ class StopTargets(unittest.TestCase):
                     self.assertLess(sent.index(f"KILL -TERM {other.pid}"), sent.index(f"KILL -CONT {other.pid}"))
                     self.assertLess(sent.index(f"KILL -CONT {other.pid}"), sent.index(f"KILL -KILL {other.pid}"))
                 self.assertEqual(set(sent), want)
-                other.kill()
-                other.wait()
 
     def test_a_record_of_another_process_gives_no_group(self) -> None:
         other = subprocess.Popen(["sleep", "5"], start_new_session=True)

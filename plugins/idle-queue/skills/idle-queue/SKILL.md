@@ -375,8 +375,9 @@ The queue shares its user with everything else that user runs, so it is careful 
 - If a job hands its environment to the service manager (`systemctl --user import-environment`, which some desktop
   start scripts run), every service started after that carries the mark. The queue asks the manager before it signals.
   If the manager has the mark, that mark is never used again, and only the scope or the process group is stopped;
-  `runner.log` says so. It asks every 30 s while a job runs (with an idle check) and before each stop, so it misses a
-  mark that the manager was given and lost again in between.
+  `runner.log` says so. It asks at every look while a job runs (every 30 s with an idle check, every 5 s with a quick
+  check or a memory floor) and before each stop, so it misses a mark that the manager was given and lost again in
+  between.
 - If the manager doesn't answer within 3 s (a loaded machine), the job keeps its mark and the idle check still gets it.
   A stop then reaches the scope or the process group, and what carried the mark when the manager last said it didn't have
   it. Something that started since may be the job's or a service, so it isn't signalled. It isn't forgotten either:
