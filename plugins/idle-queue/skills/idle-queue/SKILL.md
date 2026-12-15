@@ -143,8 +143,11 @@ idle-queue wait 30_job        # start this in the background, right away
     within half a second while a check runs), and waits for its end. If the runner hasn't begun within that plus 10 s
     (a loaded machine, a runner that is stopped), it says the runner hasn't answered and exits 1: the request stands,
     and the runner acts on it when it gets to it. An interrupted cancel leaves its request too, and a second cancel
-    finds it and only waits. If the job's runner has died, `cancel` stops the job itself; so it does under a runner
-    from before 2.1.0, which doesn't answer requests.
+    finds it and only waits. If the job's runner has died, `cancel` stops the job itself (a Ctrl-C waits until it
+    has let go of the job, held still for its TERMs); so it does under a runner from before 2.1.0, which doesn't
+    answer requests and names itself in no `.runner`. A runner from 2.1.0 on writes a missing `.runner` again at each
+    look, so `cancel` gives the lock's holder a look and 2 s more to show up or to answer before it takes it for an
+    older one.
 - Start `idle-queue wait <job>` in the background as soon as you queue: in Claude Code, Bash with
   `run_in_background`; elsewhere, any background process your agent hears about when it exits. When it exits, you
   are woken with the job's rc and the last 25 lines of its log. Read them, fix what broke, and queue the next step.
@@ -191,7 +194,7 @@ With an idle check set (`install --idle-check`), the queue also uses the machine
   back in the queue under its own name. It runs again at the next idle time or night. A job that ends by itself at that
   moment is recorded as it ended. A job already being stopped (its deadline, a cancel) isn't stopped again, paused, or
   put back: a busy result changes nothing, and a stop result only brings its KILL sooner, to the 20 s. While a job
-  stops, the checks run only while one can end before its KILL (`NQ_IDLE_TIMEOUT_S` + 2 s ahead of it). A
+  stops, the checks go on as before until its KILL: a stop result late in its grace still brings the KILL sooner. A
   check doesn't hold anything up: while it runs, the runner acts within half a second on the deadline, a cancel and a
   KILL that is due, and a cancel that came during it is read again before its result is acted on: the job is
   cancelled, not paused or put back. A paused job is continued at its deadline or on a cancel, so it gets to its TERM
@@ -432,13 +435,14 @@ The queue shares its user with everything else that user runs, so it is careful 
 - A paused job keeps its memory (and GPU memory) until it goes on or is stopped. The floor, its `--mem` cap and its
   `oom_score_adj` bound the harm; a check can stop a job that has been paused too long (`IDLE_QUEUE_PAUSED_S`).
 - A pause reaches the job's processes as a stop does: what escapes a stop (see above) isn't paused either.
-- A runner killed outright (SIGKILL, the OOM killer) while its job is paused leaves the job's process group orphaned
-  with stopped processes in it: the kernel then sends that group HUP and CONT, so the job dies of the HUP, or runs on,
-  unwatched, if it ignores HUP. The next runner records it lost and stops what is left; with no runner, the job's
-  `timeout` stops its process group `NQ_KILL_AFTER_S` + 60 s past its deadline. A runner killed while it was sending
-  a job's TERMs leaves that to the next one, which sends them again: some processes may get two. One killed in the
-  moment its job is held still leaves it so: frozen until the next runner, or, without a scope, stopped as a paused
-  job is (above).
+- A runner killed outright (SIGKILL, the OOM killer) while its job is paused, or, without a scope, in the moment its
+  job's process group is stopped for its TERMs, leaves that group orphaned with stopped processes in it: the kernel
+  then sends the group HUP and CONT, so the job dies of the HUP before it gets its TERM, or runs on, unwatched, if it
+  ignores HUP. The next runner records it lost and stops what is left; with no runner, the job's `timeout` stops its
+  process group `NQ_KILL_AFTER_S` + 60 s past its deadline. A runner killed while it was sending a job's TERMs leaves
+  that to the next one, which sends them again (a process can get two, unless it is still held: then they are one).
+  A scope left frozen in that moment, by a runner or by a `cancel` killed outright, stays frozen, timeout included,
+  until the next runner, `status`, `add` or `cancel` takes the stop over and thaws it; its TERMs arrive then.
 - A job that stops its own process group (`kill -STOP 0`) stops its timeout process too; the runner continues that
   one at each look, so it sees the job end. The job's own processes stay as the job left them until a stop continues
   them.

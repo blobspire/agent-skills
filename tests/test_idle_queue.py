@@ -2706,29 +2706,28 @@ class IdleQueue(unittest.TestCase):
         self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
         self.stop(runner)
 
-    def test_a_job_that_is_stopping_is_checked_only_while_a_check_can_end_before_its_kill(self) -> None:
-        """While a job stops, a check's verdict can only bring its KILL sooner (as at a deadline before 2.1.0): the
-        checks go on as before while one can end before the KILL (it may take NQ_IDLE_TIMEOUT_S + 2 s), and then stop.
-        Here the KILL is 8 s after the deadline, and a check takes up to 4 s."""
-        for quick in (False, True):
-            with self.subTest(quick=quick):
+    def test_a_stop_result_late_in_a_grace_still_brings_the_kill_sooner(self) -> None:
+        """While a job stops, its checks go on until its KILL: a 3 in the last seconds of a long grace (here within
+        NQ_IDLE_TIMEOUT_S + 2 s of it, when a check begun then could still run at the KILL) brings the KILL sooner,
+        from the quick check or from the idle check. A check that runs at the KILL holds up nothing (see
+        test_a_slow_check_holds_up_neither_the_deadline_nor_the_kill)."""
+        for which in ("quick", "idle"):
+            with self.subTest(check=which):
                 shutil.rmtree(self.q, ignore_errors=True)
-                self.idle_setup(settle=0, preempt_grace=8, kill_after=8, extra="NQ_RESUME_AFTER_S=60\n")
-                if quick:
-                    self.quick_setup("idle")
-                name, terms, ready = self.stubborn(f"nc{int(quick)}", "--max-runtime", "3s")
+                self.idle_setup(settle=0, preempt_grace=1, kill_after=20,
+                                extra="NQ_RESUME_AFTER_S=60\nNQ_IDLE_TIMEOUT_S=10\n")
+                self.quick_setup("idle")
+                name, terms, ready = self.stubborn(f"l{which[0]}", "--max-runtime", "3s")
                 runner = self.start("run")
                 self.wait_until(ready.exists, 20, "the job never started")
                 deadline = int(text(self.q / "running" / f"{name}.stop").split()[0])
+                while time.time() < deadline + 10:
+                    time.sleep(0.1)
+                self.set_machine("stop: sat down", self.quick if which == "quick" else None)
                 self.wait_for_log(f"end {name} rc 137 at-max-runtime", 20)
-                full = [int(ln.split()[0]) - deadline for ln in text(self.checks).splitlines()]
-                self.assertTrue([t for t in full if t < 0], "it was never checked while it ran")
-                self.assertTrue([t for t in full if 1 <= t <= 4], f"never checked while it stopped: {full}")
-                self.assertEqual([t for t in full if t >= 5], [], "a check that could not end before the KILL")
-                if quick:
-                    q = [float(ln.split()[0]) - deadline for ln in text(self.quick_log).splitlines()]
-                    self.assertTrue([t for t in q if 1 <= t < 3.5], q)
-                    self.assertEqual([t for t in q if t >= 4.6], [], q)
+                self.assertLess(time.time() - deadline, 15, "the 3 didn't bring its KILL sooner (due at +20 s)")
+                self.assertIn(f"{name} is already stopping at its deadline; someone needs the machine", self.log())
+                self.assertEqual(text(terms).count("TERM"), 1)
                 self.stop(runner)
 
     def test_a_cancel_waits_for_a_runner_that_is_stalled_and_its_request_stands(self) -> None:
@@ -2787,6 +2786,144 @@ class IdleQueue(unittest.TestCase):
                 self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
                 self.assertFalse((self.q / "running" / "50_old.stop").exists())
                 job.wait(timeout=10)
+
+    def fake(self, name: str, script: str) -> None:
+        """An executable `name` in front of the others on the PATH that the queue's commands get."""
+        d = self.tmp / "fakes"
+        d.mkdir(exist_ok=True)
+        (d / name).write_text(script)
+        (d / name).chmod(0o755)
+        if not self.env["PATH"].startswith(f"{d}:"):
+            self.env["PATH"] = f"{d}:{self.env['PATH']}"
+
+    @staticmethod
+    def thaw(cg: Path) -> None:
+        """(cleanup) Let go of a job a failed test left held still, and end what is left of it: the test's own."""
+        try:
+            (cg / "cgroup.freeze").write_text("0")
+            pids = [int(x) for x in (cg / "cgroup.procs").read_text().split()]
+        except (OSError, ValueError):
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_a_job_its_runner_left_held_still_is_let_go_by_whoever_takes_its_stop_over(self) -> None:
+        """A runner killed outright just after it recorded a stop's TERMs as sent ("termed"), its job still held still
+        (its scope frozen, the TERMs waiting, its timeout process too): the next runner, `status` or a `cancel` thaws it
+        as it takes the stop over, and the job takes its one TERM and saves, long before its KILL. (An `mv` in front of
+        the runner kills it at that moment.)"""
+        if not scopes_usable():
+            self.skipTest("needs systemd user scopes")
+        real_mv = shutil.which("mv", path=self.env["PATH"])
+        for who in ("runner", "status", "cancel"):
+            with self.subTest(who=who):
+                shutil.rmtree(self.q, ignore_errors=True)
+                self.idle_setup(settle=0, preempt_grace=4, kill_after=30, extra="NQ_RESUME_AFTER_S=60\n")
+                once = self.tmp / f"killed-{who}"
+                self.fake("mv", f'#!/bin/bash\n{real_mv} "$@" || exit\n'
+                                f'case ${{@: -1}} in *.stop) if [ ! -e {once} ] && grep -q " termed " "${{@: -1}}"; then '
+                                f': > {once}; kill -KILL $PPID; fi ;; esac\n')
+                cmd, saved, ready = self.timed(f"h{who[0]}", 2)
+                name = self.add(f"h{who[0]}", f"exec {cmd}\n", "--max-runtime", "3s", pause=True)
+                runner = self.start("run")
+                self.wait_until(ready.exists, 20, "the job never started")
+                cg = Path("/sys/fs/cgroup" + text(self.q / "running" / f"{name}.cg").strip())
+                self.addCleanup(self.thaw, cg)
+                runner.wait(timeout=20)                     # (killed at its deadline, as it was to let go of the job)
+                self.assertEqual(runner.returncode, -signal.SIGKILL)
+                self.assertRegex(text(self.q / "running" / f"{name}.stop"), r" deadline termed ")
+                self.assertEqual(text(cg / "cgroup.freeze").strip(), "1")
+                time.sleep(1)
+                self.assertFalse(saved.exists(), "it took its TERM while it was held")
+                t0 = time.time()
+                if who == "runner":
+                    runner = self.start("run")
+                    self.wait_for_log(f"end {name} rc lost", 20)
+                    self.stop(runner)
+                elif who == "status":
+                    self.nq("status")
+                    self.wait_until(lambda: "saved" in text(saved), 10, "it never saved")
+                    runner = self.start("run")
+                    self.wait_for_log(f"end {name} rc lost", 20)
+                    self.stop(runner)
+                else:
+                    c = self.nq("cancel", name)
+                    self.assertIn(f"stopped {name}; its runner had died, so it is recorded as lost", c.stdout)
+                self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
+                self.assertLess(self.events(saved)[1][1] - t0, 10, "it was KILLed, not let go")
+                self.assertIn(f"letting go of {name}: it was left held still", self.log())
+
+    def test_a_ctrl_c_on_a_cancel_that_stops_the_job_itself_waits_until_it_has_let_go(self) -> None:
+        """A cancel that stops a job itself (here one whose runner died) holds it still while it sends the TERMs. A
+        Ctrl-C then (to the cancel's process group, as from its terminal: a `grep` in front of the cancel sends it, as
+        the cancel waits for the scope to freeze) ends the cancel only once the TERMs are out, on record, and the job is
+        let go: it takes its TERM and saves."""
+        if not scopes_usable():
+            self.skipTest("needs systemd user scopes")
+        real_grep = shutil.which("grep", path=self.env["PATH"])
+        self.idle_setup(settle=0, preempt_grace=4, kill_after=30, extra="NQ_RESUME_AFTER_S=60\n")
+        cmd, saved, ready = self.timed("ci", 2)
+        name = self.add("ci", f"exec {cmd}\n", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        cg = Path("/sys/fs/cgroup" + text(self.q / "running" / f"{name}.cg").strip())
+        self.addCleanup(self.thaw, cg)
+        runner.kill()
+        runner.wait(timeout=10)
+        once = self.tmp / "interrupted"
+        self.fake("grep", f'#!/bin/bash\ncase "$*" in "-qsx frozen 1 "*) if [ ! -e {once} ]; then : > {once}; '
+                          f'kill -INT -- -$PPID; fi ;; esac\nexec {real_grep} "$@"\n')
+        c = subprocess.run([str(NQ), "cancel", name], env=self.env, capture_output=True, text=True, timeout=60,
+                           start_new_session=True)               # (its own process group, which the Ctrl-C reaches)
+        self.assertTrue(once.exists(), "the cancel never held the job still")
+        self.assertEqual(c.returncode, 130, c.stdout + c.stderr)
+        self.assertEqual(text(cg / "cgroup.freeze").strip(), "0", "the cancel left the job held still")
+        self.assertRegex(text(self.q / "running" / f"{name}.stop"), r" cancel termed ")
+        self.wait_until(lambda: "saved" in text(saved), 10, "it never saved")
+        self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
+        runner = self.start("run")
+        self.wait_for_log(f"end {name} rc lost", 20)
+        self.stop(runner)
+
+    def test_a_runner_keeps_its_record_and_a_cancel_gives_it_a_look_when_the_record_is_gone(self) -> None:
+        """$Q/.runner gone while a runner from 2.1.0 on runs a job (a write that failed, say): the runner writes it
+        again at its next look, and a cancel that finds it gone gives the lock's holder that look, and 2 s, before it
+        takes it for a runner from before 2.1.0: the runner stops the job, with one TERM."""
+        self.idle_setup(settle=0, preempt_grace=4, kill_after=10, extra="NQ_RESUME_AFTER_S=60\nNQ_QUICK_POLL_S=2\n")
+        cmd, saved, ready = self.timed("rr", 2)
+        name = self.add("rr", f"exec {cmd}\n", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        rec = self.q / ".runner"
+        self.assertEqual(text(rec).split()[0], str(runner.pid))
+        rec.unlink()
+        self.wait_until(lambda: rec.exists() and text(rec).split()[0] == str(runner.pid), 5,
+                        "the runner never wrote its record again")
+        rec.unlink()
+        c = self.nq("cancel", name, check=False)
+        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+        self.assertIn(f"stopped {name}: it ended rc 124 cancelled", c.stdout)
+        self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
+        self.stop(runner)
+
+    def test_a_stop_file_left_from_an_earlier_run_is_gone_before_the_next_starts(self) -> None:
+        """running/<job>.stop left from an earlier run of that name (by a cancel beside a runner from before 2.1.0, or
+        a runner that died) is removed before the job is moved into running/ again, so nothing that looks between that
+        and the job's start finds a stop that isn't this run's (here an nvidia-smi in front, which the runner asks
+        just before the start)."""
+        self.open_for(6)
+        (self.q / "running").mkdir(parents=True, exist_ok=True)
+        name = self.add("again", "echo ran\n")
+        (self.q / "running" / f"{name}.stop").write_text("1 2 cancel termed 1.2\n")
+        seen = self.tmp / "seen"
+        self.fake("nvidia-smi", f'#!/bin/sh\nls {self.q / "running"} > {seen}\necho "1 MiB, 2 MiB"\n')
+        self.run_window()
+        self.assertIn(f"{name}.sh", text(seen))
+        self.assertNotIn(f"{name}.stop", text(seen))
+        self.assertRegex(self.log(), rf"end {name} rc 0")
 
     def test_file_cache_at_its_mem_is_not_taken_for_running_out_of_it(self) -> None:
         """A job that reads more than its --mem of files fills its scope with file cache, which memory.peak counts and
