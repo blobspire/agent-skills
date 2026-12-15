@@ -58,9 +58,10 @@ The job is a script, and it runs under systemd, not in your shell:
   stopped instead, as below.
 - **It can be stopped at any moment.** The window's end, a cancel, someone needing what the job holds (the idle check
   says so with exit 3), memory running short (`--mem` below), and, for a job added with `--no-pause`, any busy
-  result: all stop a job the same way, TERM to its processes (and CONT, if it was paused, so its TERM handler runs),
-  then KILL after a grace. The grace is 120 s at the window's end or on a cancel, but only 20 s (or less, as the owner
-  set it) when someone needs the machine. A job stopped because the machine got busy goes back in the queue and later
+  result: all stop a job the same way, TERM to its processes, then KILL after a grace. A paused job is continued
+  first, and then stopped as a running one is, so its TERM handlers run (those of the programs it started too). The
+  grace is 120 s at the window's end or on a cancel, but only 20 s (or less, as the owner set it) when someone needs
+  the machine. A job stopped because the machine got busy goes back in the queue and later
   runs again from the top, so checkpoint as you go (a few seconds may be all you get after TERM) and resume from the
   checkpoint, or make the job safe to rerun. A job that truly can't be interrupted by day should be added with
   `--night-only`: it then runs only in the nightly window.
@@ -81,9 +82,11 @@ The job is a script, and it runs under systemd, not in your shell:
     (`ControlMaster`, also `auto`): the sessions opened through it later would die with the job. Start those outside the
     queue, before the job.
 - **Outputs** go in your own run directory, never in the queue's directory.
-- **Memory.** Say the most RAM the job uses with `--mem` (below). It is the job's cap: past it, the kernel kills the
-  job's own processes, not anyone else's. Each job also gets `oom_score_adj` 500, so if the machine runs out of memory
-  the kernel takes the queue's job before someone's session.
+- **Memory.** Say the most RAM the job uses with `--mem` (below). It is the job's cap, with no swap beyond it: a
+  process of the job that goes over it is killed by the kernel, and the service manager then stops what is left of the
+  job (only the job's own processes, not anyone else's). A script that runs on after such a kill may still exit 0:
+  `wait` says it ran out of memory. Each job also gets `oom_score_adj` 500, so if the machine runs out
+  of memory the kernel takes the queue's job before someone's session.
 - **GPU memory.** Check what is free first (`nvidia-smi`): other users' processes may hold some.
 - **Size.** Keep a job to a few hours, so other agents' jobs also run, and so a preemption costs little. Split long
   work into resumable chunks.
@@ -111,11 +114,15 @@ idle-queue wait 30_job        # start this in the background, right away
   - **80 and up**: background work that can wait for days.
 - `--max-runtime` (90m, 2h, 1h30m) bounds a job that starts outside the window; give a realistic figure plus some
   margin. `--night-only` keeps the job to the window: it never starts on idle time.
-- `--mem` (6G, 512M, 1.5G: binary units) is the most memory the job uses. It becomes the cap of the job's scope
-  (`MemoryMax`), in place of the queue's `--memory-max`. Where the owner set a memory floor (`install --mem-keep`), the
-  job starts only once that much plus the floor is available, and a job without `--mem` is taken to need the owner's
-  default (`status` shows both). Size it from a measurement: the end of each run's log line, and `wait`, say the most
-  the job used.
+- `--mem` (6G, 512M, 1.5G: binary units; at least 64M) is the most memory the job uses. It becomes the cap of the
+  job's scope (`MemoryMax`, and `MemorySwapMax=0`), in place of the queue's `--memory-max` (which leaves swap as it
+  is). Where the owner set a memory floor (`install --mem-keep`), the job starts only once that much plus the floor is
+  available, and a job without `--mem` is taken to need the owner's default (`status` shows both). Size it from a
+  measurement: the end of each run's log line, and `wait`, say the most the job used ("all of its --mem" when it
+  reached its cap, and "out of memory" when a process of it was killed there: raise `--mem` then). The peak is as
+  last seen: the runner looks every 30 s (every 5 s with a quick check or a floor) and once as the job ends, so a job
+  that ends within a few seconds may show none. Without a scope (see [Limits](#limits)), `--mem` is no cap and no peak
+  is known; it still counts for the start.
 - `--no-pause`: when the machine gets busy, stop the job and put it back in the queue, instead of pausing it. For jobs
   that time themselves or hold live network sessions (see [Write the job](#write-the-job)). Jobs queued before 2.1.0
   are treated this way too.
@@ -160,19 +167,20 @@ With an idle check set (`install --idle-check`), the queue also uses the machine
   check in between. `runner.log` has a line for each pause (with the reason) and each resume; `status` shows `paused
   since HH:MM (<reason>)`. A pause is not a preemption: it doesn't count toward the three below.
 - **Stopping.** When a check exits 3 (someone needs what the job holds), and for a job added with `--no-pause` (or
-  queued before 2.1.0) when it says busy at all, the job is stopped (TERM to its own processes, then CONT if they were
-  paused, KILL after 20 s, `NQ_PREEMPT_KILL_AFTER_S`), logged as `preempted` with the check's reason, and put back in
-  the queue under its own name. It runs again at the next idle time or night. A job that ends by itself at that moment
-  is recorded as it ended. One already stopping at its deadline isn't put back either: it ends there, only with the
-  shorter grace; a paused one is continued then, so it gets to its TERM handler. But a job that reaches its deadline
-  after being paused for more than a quarter of its run is put back, as a preemption: the machine took its time.
+  queued before 2.1.0) when it says busy at all, the job is stopped (continued first if it was paused, then TERM to its
+  own processes, KILL after 20 s, `NQ_PREEMPT_KILL_AFTER_S`), logged as `preempted` with the check's reason, and put
+  back in the queue under its own name. It runs again at the next idle time or night. A job that ends by itself at that
+  moment is recorded as it ended. One already stopping at its deadline isn't put back either: it ends there, only with
+  the shorter grace; a paused one is continued then, so it gets to its TERM handler. (`cancel` of a paused job waits a
+  few seconds for the runner to continue it.) But a job that reaches its deadline after being paused for more than a
+  quarter of its run is put back, as a preemption: the machine took its time.
 - **Memory** (with `install --mem-keep`). A job starts only when MemAvailable is at least its `--mem` (or the
   default) plus the floor. That is looked at when the job would start, after the settle, and doesn't restart the
   settle. If the next job doesn't fit, the first one behind it that fits starts instead, so a big job may wait up to a
   small job's run after memory frees; `status` and `runner.log` say `waiting for memory` when none fits. While a job
   runs or is paused, MemAvailable is looked at every 5 s: under the floor, the job is stopped and put back.
-- **Inside the window** the check applies too: a busy check starts nothing, and pauses or stops a running job. There a job
-  starts as soon as the check passes, unless it said busy within the settle time; then the same settle applies.
+- **Inside the window** the check applies too: a busy check starts nothing, and pauses or stops a running job. There
+  a job starts as soon as the check passes, unless it said busy within the settle time; then the same settle applies.
 - **Status.** `idle-queue status` shows the mode, the check's last result and reason, and how far the settle has
   got. `runner.log` records each preemption, pause and resume, each start's mode, and changes of the check's result:
   at most one every 5 minutes (`NQ_IDLE_LOG_S`), with a count of the changes it left out and the last busy reason
@@ -194,7 +202,9 @@ The check is a command, run as the queue's user:
   `$HOME` with no stdin.
 - A **quick check** (`install --idle-quick-check`) is optional: a light command with the same answers, run every 5 s
   while a job runs or is paused, so a person is seen within seconds. It never starts a job, and its passing results
-  aren't recorded: only the full check tells that the machine is idle. The two never run at the same time.
+  aren't recorded: only the full check tells that the machine is idle. The two never run at the same time. `install`
+  tries it once and refuses one that exits anything but 0, 1 or 3 (a check that doesn't know an option it was given
+  would otherwise pause every job as it starts).
 - It must finish within 20 s (`NQ_IDLE_TIMEOUT_S`). A timeout, a crash or a command that can't run counts as busy.
 - Keep it read-only: it runs every 30 s while jobs wait or run, and must never stop or signal anything itself.
 - Leave out the job's own load, and nothing else, or a job would preempt itself. While a job runs, the check gets two
@@ -267,23 +277,24 @@ owner chooses the window, the policy, and whether jobs may also run on idle time
     after it stops for any reason, since it is meant to be up all the time;
   - writes `idle-queue.service`, with the memory cap and nice 10 (and no start timeout with an idle check).
 - `--idle-check` runs the check once and shows its answer; a command that can't run is refused. `--idle-check ''`
-  removes it, back to the window only. `--idle-quick-check` (needs an idle check) is tried the same way.
+  removes it, and its quick check with it: back to the window only. `--idle-quick-check` (needs an idle check) is tried
+  the same way, and must answer 0, 1 or 3.
 - `--mem-keep` is the memory floor: the queue then sees to memory itself (start a job when its `--mem` plus the floor
   is available, stop it when less than the floor is) and tells the check so. `--mem-default` is what a job without
-  `--mem` is taken to need. `''` turns either off.
+  `--mem` is taken to need. `''` turns either off. Each is at least 64M, and the two together must be less than the
+  machine's memory.
 - **Setting an idle check for the first time changes what the jobs already queued may do.** They were queued for the
   window, and now any that wasn't added with `--night-only` may run by day as well. `install` lists them. Tell their
   owners, or cancel one and add it again with `--night-only`.
-- Run `install` again with any flag to change that setting; the others are kept, including hand edits to the
-  config's `NQ_POLL_S`, `NQ_MIN_LEFT_S` (no job starts in the window with less than this left, 600 s),
-  `NQ_KILL_AFTER_S` (TERM to KILL, 120 s), `NQ_IDLE_POLL_S` (how often the check runs, 30 s), `NQ_IDLE_TIMEOUT_S`
-  (20 s), `NQ_MAX_RUNTIME_S` (the default max runtime outside the window, 14400 s), `NQ_PREEMPT_KILL_AFTER_S` (TERM to
-  KILL when someone needs the machine, 20 s; never more than `NQ_KILL_AFTER_S`), `NQ_IDLE_LOG_S` (300 s),
-  `NQ_JOB_SCOPE` (`auto`, or `off` to track jobs by process group only), `NQ_QUICK_POLL_S` (5 s),
-  `NQ_RESUME_AFTER_S` (120 s) and `NQ_OOM_SCORE_ADJ` (500; empty leaves it alone). Run it again after you edit `NQ_KILL_AFTER_S`
-  (the service's stop timeout follows it) and after this plugin updates, to install the new version; a runner that is
-  up picks it up between jobs. It records the PATH of the shell you run it from, so run it from a shell whose PATH
-  jobs (and the check) should get.
+- Run `install` again with any flag to change that setting; the others are kept, including hand edits to the config's
+  `NQ_POLL_S`, `NQ_MIN_LEFT_S` (no job starts in the window with less than this left, 600 s), `NQ_KILL_AFTER_S` (TERM to
+  KILL, 120 s), `NQ_IDLE_POLL_S` (how often the check runs, 30 s), `NQ_IDLE_TIMEOUT_S` (20 s), `NQ_MAX_RUNTIME_S` (the
+  default max runtime outside the window, 14400 s), `NQ_PREEMPT_KILL_AFTER_S` (TERM to KILL when someone needs the
+  machine, 20 s; never more than `NQ_KILL_AFTER_S`), `NQ_IDLE_LOG_S` (300 s), `NQ_JOB_SCOPE` (`auto`, or `off` to track
+  jobs by process group only), `NQ_QUICK_POLL_S` (5 s), `NQ_RESUME_AFTER_S` (120 s) and `NQ_OOM_SCORE_ADJ` (500; empty
+  leaves it alone). Run it again after you edit `NQ_KILL_AFTER_S` (the service's stop timeout follows it) and after this
+  plugin updates, to install the new version; a runner that is up picks it up between jobs. It records the PATH of the
+  shell you run it from, so run it from a shell whose PATH jobs (and the check) should get.
 - It needs Linux with a systemd user session and lingering on (otherwise the timer stops when the user logs out;
   `install` warns you). It also needs bash 4.4+, GNU (or uutils) `date`, `find`, `awk`, `cmp`, `ps`, `flock` and
   `timeout`, and cgroup v2 for the jobs' scopes.
@@ -391,6 +402,11 @@ The queue shares its user with everything else that user runs, so it is careful 
 - A paused job keeps its memory (and GPU memory) until it goes on or is stopped. The floor, its `--mem` cap and its
   `oom_score_adj` bound the harm; a check can stop a job that has been paused too long (`IDLE_QUEUE_PAUSED_S`).
 - A pause reaches the job's processes as a stop does: what escapes a stop (see above) isn't paused either.
+- A runner killed outright (SIGKILL, the OOM killer) while its job is paused leaves the job's process group orphaned
+  with stopped processes in it: the kernel then sends that group HUP and CONT, so the job dies of the HUP, or runs on,
+  unwatched, if it ignores HUP. The next runner records it lost and stops what is left.
+- A job that stops its own process group (`kill -STOP 0`) stops its timeout process too; the runner continues that
+  one at each look, so the job's deadline still comes. The job's own processes stay as the job left them.
 - The window's end is enforced. Its start is when the timer fires, or when a hold ends. Without an idle check, a
   runner started outside the window does nothing.
 - The idle check is only as good as what it looks at. A person it can't see (someone at the hardware who isn't on
@@ -401,6 +417,7 @@ The queue shares its user with everything else that user runs, so it is careful 
   file, and `wait` reads all of it.
 - Without a systemd user manager or cgroup v2 (or with `NQ_JOB_SCOPE=off`), a job has no scope and is tracked by its
   process group and its mark: a process that leaves the group and clears its environment then escapes every stop.
+  It then has no memory cap of its own either (`--mem` only decides when it starts), and no peak memory is known.
 - A job that can't be moved out of `queue/` (a full or read-only disk) is skipped, and tried again after a minute, then
   after twice as long each time, up to an hour. `status` shows it as `skipped`, as it does a file whose name can't
   run. Cancelling the job and adding it again clears the wait.
