@@ -248,7 +248,8 @@ class Machine:
             rel = str(p.relative_to(self.home))
             if p.is_symlink():
                 out[rel] = "-> " + os.readlink(p)
-            elif p.is_file() and p.name not in ("idle", "runner.log", ".lock", ".hold.lock") and ".idle" not in p.name:
+            elif (p.is_file() and p.name not in ("idle", "runner.log", ".lock", ".hold.lock") and ".idle" not in p.name
+                  and not p.name.startswith(".runner")):     # (rewritten by a runner that starts anew)
                 out[rel] = p.read_text()
         return out
 
@@ -474,6 +475,9 @@ class Migrate(unittest.TestCase):
                 break
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("Nothing was changed", r.stderr)
+            # a try takes about 2 s, two of the jobs' cycles of about 1 s: without this, every try could come at the
+            # same point of a job's run, and the jobs could all end before one came between two of them
+            time.sleep(0.15)
         left = int(re.search(r"\((\d+) job\(s\) queued\)", r.stdout)[1])
         self.assertGreater(left, 0, "the jobs had all ended by then, so this showed nothing")
         for i, w in waiters.items():

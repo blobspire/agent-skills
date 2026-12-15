@@ -435,7 +435,7 @@ hold_desc() { echo "no job starts before $(when "$HOLD_UNTIL") (owner: ${HOLD_OW
 # CHECK_REASON (the first line it printed). A timeout, a crash or a command that can't run counts as busy.
 CHECK_PID="" CHECK_RC=1 CHECK_REASON=""
 run_check() {
-  local out rc=0 line cg=${CUR_CG:-} mark="" cmd=${1:-$NQ_IDLE_CHECK} what=${2:-idle check} paused=0
+  local out rc=0 line cg=${CUR_CG:-} mark="" cmd=${1:-$NQ_IDLE_CHECK} what=${2:-idle check} paused=0 who st
   if [ -n "${CUR_JOB:-}" ]; then mark=$T_MARK; fi       # as vetted by the last aim_current
   if [ -n "${CUR_JOB:-}" ] && [ -n "${PAUSED_AT:-}" ]; then paused=$(( $(date +%s) - PAUSED_AT )); fi
   # a job without a scope runs in the runner's own cgroup: that is the job's only where the runner is the service, and
@@ -450,7 +450,28 @@ run_check() {
       && exec timeout --kill-after=2 "$NQ_IDLE_TIMEOUT_S" bash -c "$cmd" ) \
     > "$out" 2>&1 < /dev/null 7>&- 8>&- 9>&- &
   CHECK_PID=$!
-  wait "$CHECK_PID" || rc=$?   # a signal to the runner interrupts this wait at once
+  # a signal to the runner interrupts these waits at once. While its job runs, the runner wakes every 0.5 s for what
+  # can't wait for the check (watch_due), without collecting the job's end here (only bash 5.1 can wait for one of two
+  # given children; an older one looks every 0.2 s); a check that was to tell whether the job may go on is ended once
+  # the job's script has (its result would be dropped: see idle_check)
+  if [ -n "$W_ON" ] && [ "$WAIT_P" = 1 ]; then
+    while :; do
+      sleep 0.5 9>&- & TICK_PID=$!
+      who="" st=0
+      wait -n -p who "$CHECK_PID" "$TICK_PID" || st=$?
+      if [ "$who" = "$CHECK_PID" ]; then rc=$st; break; fi
+      if [ "$who" != "$TICK_PID" ]; then kill_child "$TICK_PID"; wait "$TICK_PID" 2>/dev/null || true; fi
+      TICK_PID=""
+      watch_due
+      check_over
+    done
+    kill_child "$TICK_PID"
+    wait "$TICK_PID" 2>/dev/null || true
+    TICK_PID=""
+  else
+    while [ -n "$W_ON" ] && job_alive "$CHECK_PID"; do sleep 0.2; watch_due; check_over; done
+    wait "$CHECK_PID" || rc=$?
+  fi
   CHECK_PID=""
   line=$(start_of "$out" | awk 'NF { print; exit }' 2>/dev/null | cut -c1-300 || true)
   rm -f -- "$out"
@@ -464,6 +485,14 @@ run_check() {
   esac
   CHECK_RC=$rc CHECK_REASON=$line
 }
+# check_over: end the check that runs for a job whose script has ended (see run_check), once
+check_over() {
+  if [ -n "$W_MAIN" ] && [ -n "$CHECK_PID" ] && [ "$CHECK_ENDING" != "$CHECK_PID" ] && ! job_alive "$W_PID"; then
+    kill_child "$CHECK_PID" group
+    CHECK_ENDING=$CHECK_PID
+  fi
+}
+CHECK_ENDING=""
 
 # The idle state, $Q/idle: lines "checked <Unix time>", "result idle|busy", "since <when this result began>",
 # "busy_at <the last busy result, 0 for none>", "busy_why <its reason>", "logged <when a change was last logged>",
@@ -789,18 +818,38 @@ unsure() { [ -n "$T_MARK" ] && [ "$T_SURE" != all ]; }
 # stop_left [<pid to spare>]: some process of it that may be signalled is still running
 stop_left() { if unsure; then job_left "${1:-}" in_target; else job_left "${1:-}"; fi; }
 # signal_job <signal> [<pid to spare>] [<test>]: signal each process of the job aimed at (other than that one) that
-# passes the test
+# passes the test. A TERM is sent with the job held still: its scope frozen (cgroup.freeze), or without a scope its
+# process group stopped, in one step each, so a process it starts while the TERMs go out is among those that get one,
+# as with the one kill of a whole group (its timeout process can't be spared from that). Frozen, a process takes its
+# TERM once it is thawed; stopped, once the group is continued, which comes before anything of it can end.
 signal_job() {
-  local p
+  local p held="" f="/sys/fs/cgroup${T_CG:-/-}/cgroup.freeze" till
   vet_mark
   target_ok || { refuse; return 1; }
   if unsure && [ "$SILENT_LOGGED" != "$T_MARK" ]; then
     log "the service manager doesn't answer whether it has the mark of $(oneline "$T_JOB"): stopping its scope or process group, and what carried the mark before it could be the manager's"
     SILENT_LOGGED=$T_MARK
   fi
+  if [ "$1" = TERM ]; then
+    if [ -n "$T_UNIT" ]; then
+      if [ -w "$f" ] && { echo 1 > "$f"; } 2>/dev/null; then
+        held=freeze
+        mono; till=$(( MONO + 50 ))     # (usually a millisecond or two; one that takes longer is signalled as it is)
+        until grep -qsx 'frozen 1' "${f%.freeze}.events"; do mono; [ "$MONO" -lt "$till" ] || break; sleep 0.01; done
+      fi
+    elif [ -n "$T_PGID" ] && kill -STOP -- "-$T_PGID" 2>/dev/null; then
+      held=stop
+    fi
+  fi
   for p in $(job_procs); do
     if [ "$p" != "${2:-}" ] && "${3:-true}" "$p" && in_target "$p"; then kill -"$1" "$p" 2>/dev/null || true; fi
   done
+  # (the TERMs of a stop are on record as sent before the job, held still, can act on one: see begin_stop)
+  if [ "$1" = TERM ] && [ "$S_PHASE" = terming ]; then S_PHASE=termed; save_stop; fi
+  case $held in
+    freeze) { echo 0 > "$f"; } 2>/dev/null || true ;;
+    stop) kill -CONT -- "-$T_PGID" 2>/dev/null || true ;;
+  esac
 }
 # stopped <pid>: that process is stopped (SIGSTOP: a paused job's); halted <pid>: stopped, or traced, or ended;
 # on_its_way <pid>: none of these, so a pause has yet to stop it
@@ -810,39 +859,57 @@ on_its_way() { ! halted "$1"; }
 # The stop of a job. Only the runner signals its job (see watch_job): `cancel` only asks it to (running/<job>.cancel),
 # and signals the job itself only when no runner holds the lock (its runner died); a runner that takes over a lost job
 # finishes its stop. A job is running, paused (PAUSED_AT) or stopping: S_CAUSE says why its stop began (deadline,
-# cancel, preempt, leftover, runner, lost, stop), S_BEGIN when (Unix time), S_KILL when its KILL is due (MONO). Every
-# cause goes through begin_stop, which TERMs a job once: a cause that comes while it is stopping can only bring its KILL
-# sooner. running/<job>.stop mirrors it as "<begin> <kill> <cause>" in Unix time ("planned" for the stop its deadline
-# will bring, until a stop begins), written whole (a temp file moved into place), for whoever takes over.
-S_CAUSE="" S_BEGIN=0 S_KILL=0 S_KILLED="" S_SOONER=""
-stop_reset() { S_CAUSE="" S_BEGIN=0 S_KILL=0 S_KILLED="" S_SOONER=""; }
-# save_stop [planned <deadline>]: write running/<job>.stop for the job aimed at, if it is on record
+# cancel, preempt, leftover, runner, lost, stop), S_BEGIN when (Unix time), S_KILL when its KILL is due (MONO), and
+# S_MAIN whether its script still ran then. Every cause goes through begin_stop, which TERMs a job once: a cause that
+# comes while it is stopping can only bring its KILL sooner. running/<job>.stop mirrors it as "<begin> <kill> <cause>
+# <phase> <run>", <kill> in Unix time, written whole (a temp file moved into place), for whoever takes over: <phase> is
+# "terming" while its TERMs are being sent and "termed" once they all are, and <run> names the run it is of (the
+# "<pid>.<start>" that running/<job>.pid gives), so a reader ignores one left from another run. Until a stop begins
+# it says "<deadline> <its kill> planned - <run>".
+S_CAUSE="" S_BEGIN=0 S_KILL=0 S_KILLED="" S_SOONER="" S_PHASE="" S_MAIN="" STOP_FILE=1
+stop_reset() { S_CAUSE="" S_BEGIN=0 S_KILL=0 S_KILLED="" S_SOONER="" S_PHASE="" S_MAIN=""; }
+# rec_run <job>: "<pid>.<start>" of its run, from running/<job>.pid (empty before the run has started)
+rec_run() {
+  local pid="" start=""
+  read -r pid start _ < <(start_of "$Q/running/$1.pid" 4096) || true
+  if [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] && [[ $start =~ ^[1-9][0-9]{0,19}$ ]]; then echo "$pid.$start"; fi
+}
+# save_stop [planned <deadline>]: write running/<job>.stop for the job aimed at, if it is on record (not when STOP_FILE
+# is empty: a runner from before 2.1.0 keeps none)
 save_stop() {
-  local t line now
-  [ -n "$T_JOB" ] && [ -e "$Q/running/$T_JOB.sh" ] || return 0
+  local t line now run
+  [ -n "$STOP_FILE" ] && [ -n "$T_JOB" ] && [ -e "$Q/running/$T_JOB.sh" ] || return 0
+  run=$(rec_run "$T_JOB")
   now=$(date +%s)
-  if [ "${1:-}" = planned ]; then line="$2 $(( $2 + NQ_KILL_AFTER_S )) planned"
-  else mono; line="$S_BEGIN $(( now + (S_KILL > MONO ? (S_KILL - MONO + 99) / 100 : 0) )) $S_CAUSE"; fi
+  if [ "${1:-}" = planned ]; then line="$2 $(( $2 + NQ_KILL_AFTER_S )) planned - ${run:--}"
+  else mono; line="$S_BEGIN $(( now + (S_KILL > MONO ? (S_KILL - MONO + 99) / 100 : 0) )) $S_CAUSE $S_PHASE ${run:--}"; fi
   t=$(mktemp "$Q/running/.$T_JOB.stop.XXXXXX" 2>/dev/null) || return 0
   { echo "$line" > "$t" && mv -f -- "$t" "$Q/running/$T_JOB.stop"; } 2>/dev/null || rm -f -- "$t"
 }
-# read_stop <job>: RS_BEGIN, RS_KILL and RS_CAUSE from running/<job>.stop (all empty when it has no valid one)
+# read_stop <job>: RS_BEGIN, RS_KILL, RS_CAUSE and RS_PHASE from running/<job>.stop (all empty when it has no valid one,
+# or one of another run than running/<job>.pid names)
 read_stop() {
-  local b="" k="" c=""
-  RS_BEGIN="" RS_KILL="" RS_CAUSE=""
-  read -r b k c _ < <(start_of "$Q/running/$1.stop" 256) || true
-  if [[ $b =~ ^[0-9]{1,12}$ ]] && [[ $k =~ ^[0-9]{1,12}$ ]] && [[ $c =~ ^[a-z]{1,20}$ ]]; then RS_BEGIN=$b RS_KILL=$k RS_CAUSE=$c; fi
+  local b="" k="" c="" ph="" run="" cur
+  RS_BEGIN="" RS_KILL="" RS_CAUSE="" RS_PHASE=""
+  read -r b k c ph run _ < <(start_of "$Q/running/$1.stop" 256) || true
+  cur=$(rec_run "$1")
+  if [[ $b =~ ^[0-9]{1,12}$ ]] && [[ $k =~ ^[0-9]{1,12}$ ]] && [[ $c =~ ^[a-z]{1,20}$ ]] \
+      && [[ $ph =~ ^(-|terming|termed)$ ]] && [ -n "$cur" ] && [ "$run" = "$cur" ]; then
+    RS_BEGIN=$b RS_KILL=$k RS_CAUSE=$c RS_PHASE=$ph
+  fi
 }
 # stop_begun <job>: its runner has begun to stop it
 stop_begun() { read_stop "$1"; [ -n "$RS_CAUSE" ] && [ "$RS_CAUSE" != planned ]; }
-# load_stop <job>: take over the stop of a job whose runner died, as running/<job>.stop has it
+# load_stop <job>: take over the stop of a job whose runner died, as running/<job>.stop has it. One that died while it
+# sent the TERMs ("terming") may have sent some of them or none: the stop begins again, so a process of it can get a
+# second TERM, but none goes without one.
 load_stop() {
   local now
   stop_reset
-  stop_begun "$1" || return 0
+  stop_begun "$1" && [ "$RS_PHASE" = termed ] || return 0
   now=$(date +%s)
   mono
-  S_CAUSE=$RS_CAUSE S_BEGIN=$RS_BEGIN S_KILL=$(( MONO + (RS_KILL > now ? RS_KILL - now : 0) * 100 ))
+  S_CAUSE=$RS_CAUSE S_BEGIN=$RS_BEGIN S_KILL=$(( MONO + (RS_KILL > now ? RS_KILL - now : 0) * 100 )) S_PHASE=termed
 }
 # A runner's signal that comes while it signals its job is put off until it has done so (crit, uncrit), so a stop
 # that it then begins finds the job as that left it, and never TERMs a job a second time.
@@ -854,12 +921,13 @@ uncrit() {
 }
 # begin_stop <cause> <grace s> [<pid to spare>]: the job aimed at is to stop, with its KILL due <grace> s from now at
 # the latest. If it is not stopping yet: a paused one is continued (resume_job), and what else of it is stopped too
-# (CONT); then every process of it but the one spared gets TERM, once, and what is stopped is continued again. The one
-# spared is its timeout process, which would pass a TERM on to the job's process group: a second TERM. (Continued
-# before its TERM, no process of it is stopped when its main process dies of that TERM: a stopped child would then be
-# in an orphaned process group, which the kernel sends a HUP, before its TERM, so its TERM handler would never run.)
-# If it is stopping already, nothing is sent: its KILL only comes sooner, if <grace> says so (S_SOONER). Fails,
-# having signalled nothing, when the target can't be verified.
+# (CONT); then every process of it but the one spared gets TERM, once (see signal_job: a process it starts meanwhile
+# gets one too), and what is stopped is continued again. The one spared is its timeout process, which would pass a
+# TERM on to the job's process group: a second TERM. (Continued before its TERM, no process of it is stopped when its
+# main process dies of that TERM: a stopped child would then be in an orphaned process group, which the kernel sends a
+# HUP, before its TERM, so its TERM handler would never run.) running/<job>.stop says "terming" before the first TERM
+# and "termed" after the last, before the job, held still for its TERMs, can act on one. If it is stopping already, nothing is sent: its KILL only comes sooner, if <grace> says
+# so (S_SOONER). Fails, having signalled nothing, when the target can't be verified.
 begin_stop() {
   local k
   S_SOONER=""
@@ -870,12 +938,15 @@ begin_stop() {
   fi
   if ! target_ok; then refuse; return 1; fi
   crit
-  S_CAUSE=$1 S_BEGIN=$(date +%s) S_KILL=$k S_KILLED=""
+  S_CAUSE=$1 S_BEGIN=$(date +%s) S_KILL=$k S_KILLED="" S_PHASE=terming S_MAIN=""
+  # (whether the job's script still runs: its timeout process ends with it)
+  if [ "$T_JOB" = "${CUR_JOB:-}" ] && [ -n "${CUR_PID:-}" ] && job_alive "$CUR_PID"; then S_MAIN=1; fi
   save_stop
   if [ -n "${PAUSED_AT:-}" ] && [ "$T_JOB" = "${CUR_JOB:-}" ]; then resume_job "$(stop_why "$1")"; fi
   if job_left "" stopped; then signal_job CONT "" stopped || true; fi
   signal_job TERM "${3:-}" || true
   if job_left "" stopped; then signal_job CONT "" stopped || true; fi
+  if [ "$S_PHASE" != termed ]; then S_PHASE=termed; save_stop; fi
   uncrit
 }
 stop_why() {
@@ -987,7 +1058,7 @@ recover_lost() {
     if job_left || { ! target_ok && [ -n "$REFUSED_SELF" ]; }; then
       [ "$mode" = runner ] || continue
       log "stopping $(oneline "$b"): still running, but its runner died"
-      load_stop "$b"                      # (a stop it had begun goes on: no second TERM)
+      load_stop "$b"                      # (a stop whose TERMs it had sent goes on; one it was sending begins again)
       stop_job "$NQ_KILL_AFTER_S" "$T_PGID" lost || true
       set_aside
     fi
@@ -1094,12 +1165,15 @@ wake_timeout() { if [ -n "$CUR_PID" ] && stopped "$CUR_PID"; then kill_child "$C
 
 # machine_verdict <pid or "">: what the runner's job may do now, from the memory floor, the quick check and, every
 # NQ_IDLE_POLL_S (FULL_AT: when it last ran), the idle check: VERDICT empty (go on), busy, or stop (someone needs what
-# it holds: a check's exit 3, or MemAvailable under the floor), WHY why, and FULL_OK when the idle check passed
+# it holds: a check's exit 3, or MemAvailable under the floor), WHY why, and FULL_OK when the idle check passed. While
+# the job stops, the checks run only while they can end before its KILL (see watch_job).
 FULL_AT=0
 machine_verdict() {
   VERDICT="" WHY="" FULL_OK=""
   if mem_on && below_floor; then
     VERDICT=stop WHY=$FLOOR_WHY
+  elif [ -n "$S_CAUSE" ] && ! in_time; then
+    :   # a job that is stopping can only get its KILL sooner: a check that can't end before its KILL changes nothing
   elif idle_on; then
     if [ -n "$NQ_IDLE_QUICK_CHECK" ] && ! idle_check "$1" quick; then
       VERDICT=busy WHY=$CHECK_REASON
@@ -1114,6 +1188,8 @@ machine_verdict() {
     fi
   fi
 }
+# in_time: a check begun now can end before the KILL of the job that stops (it may take NQ_IDLE_TIMEOUT_S + 2 s)
+in_time() { mono; [ -z "$S_KILLED" ] && [ $(( MONO + (NQ_IDLE_TIMEOUT_S + 2) * 100 )) -lt "$S_KILL" ]; }
 # hurry: the verdict is one that would stop the runner's job (stop; or busy, for a job that may not be paused), so a
 # stop of it that has begun gets its KILL sooner; NEED says so for the log
 NEED=""
@@ -1143,10 +1219,11 @@ clock_cs() {
 # leave the job unwatched; and the runner is the only one to signal the job, see begin_stop). It looks every look_tick
 # s: its memory, its timeout process (wake_timeout), a paused job's processes, the quick check and the memory floor when
 # they are set, and every NQ_IDLE_POLL_S the idle check. Its sleep between looks ends early at the deadline, and while
-# the job stops, at its KILL; and the end of the job's script wakes it at once.
+# the job stops, at its KILL; the end of the job's script wakes it at once; and while a check runs, it wakes every 0.5 s
+# for what can't wait (watch_due).
 # - The deadline: begin_stop with NQ_KILL_AFTER_S (LATE). The job's timeout process is only a far backstop, for a runner
 #   that is gone.
-# - A cancel (running/<job>.cancel, looked for at each look and again after the checks): begin_stop, NQ_KILL_AFTER_S.
+# - A cancel (running/<job>.cancel, looked for at each wake): begin_stop, NQ_KILL_AFTER_S.
 # - The machine is busy (a check exits non-zero, but not 3): a pausable job that is not stopping is paused, and goes on
 #   once the idle check has passed for NQ_RESUME_AFTER_S without a break (a busy result from either check starts that
 #   over). It changes nothing for a job that is stopping. Any other job is stopped, as below.
@@ -1154,13 +1231,19 @@ clock_cs() {
 #   grace. If no stop had begun, that is a preemption (PREEMPTED, PREEMPT_REASON): the job is put back in the queue.
 # - Its script ended and processes of it are left (LEFT_BEHIND): begin_stop with NQ_KILL_AFTER_S, if none had begun;
 #   watched as above until they have ended.
-# A stop that has begun only ever gets its KILL sooner. Sets JOB_RC, JOB_ENDED (when its script ended) and LEFT_BEHIND.
+# A stop that has begun only ever gets its KILL sooner. While a job stops, the checks run only while they can end before
+# its KILL (the memory floor is read all along). Sets JOB_RC, JOB_ENDED (when its script ended) and
+# LEFT_BEHIND. A job whose script was still running when its deadline or a cancel stopped it ends as its timeout
+# process would have ended it then: rc 124, or 137 when it took the KILL, whatever its script exited with.
 TICK_PID=""
 WAIT_P=0   # bash 5.1+: wait -n -p says which child ended
 if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then WAIT_P=1; fi
+# what watch_due needs: the job's timeout process, its deadline, whether its script still runs, the pid to spare
+W_ON="" W_PID="" W_DL=0 W_MAIN="" W_SPARE="" CANCEL_SEEN=""
 watch_job() {
-  local pid=$1 dl=$2 s who main=1 spare=$1 tick next verdict why full_ok now
-  JOB_RC="" LEFT_BEHIND="" JOB_ENDED=0
+  local pid=$1 dl=$2 s who tick next verdict why full_ok now end_killed=""
+  JOB_RC="" LEFT_BEHIND="" JOB_ENDED=0 CANCEL_SEEN=""
+  W_ON=1 W_PID=$pid W_DL=$dl W_MAIN=1 W_SPARE=$pid
   mono; FULL_AT=$MONO
   tick=$(look_tick)
   next=$(( MONO + tick * 100 ))
@@ -1173,14 +1256,14 @@ watch_job() {
       if { [ -z "$S_KILLED" ] || [ "$MONO" -lt $(( S_KILLED + 500 )) ]; } && [ $(( S_KILL - MONO )) -lt "$s" ]; then
         s=$(( S_KILL - MONO ))
       fi
-    elif [ -n "$main" ]; then
+    elif [ -n "$W_MAIN" ]; then
       clock_cs
       if [ "$CLOCK_CS" -lt $(( dl * 100 )) ] && [ $(( dl * 100 - CLOCK_CS )) -lt "$s" ]; then s=$(( dl * 100 - CLOCK_CS )); fi
     fi
-    if [ -z "$main" ] && [ "$s" -gt 50 ]; then s=50; fi        # (what it left is looked for every 0.5 s)
+    if [ -z "$W_MAIN" ] && [ "$s" -gt 50 ]; then s=50; fi      # (what it left is looked for every 0.5 s)
     if [ "$s" -lt 20 ]; then s=20; fi
     sleep "$(( s / 100 )).$(( s % 100 / 10 ))$(( s % 10 ))" 9>&- & TICK_PID=$!
-    if [ -n "$main" ]; then
+    if [ -n "$W_MAIN" ]; then
       s=0 who=""
       # wake when the job ends or the tick does, whichever is first (the job and the tick are the runner's only
       # children here; a paused job's timeout process is not stopped, so it is not taken for one that ended)
@@ -1188,17 +1271,17 @@ watch_job() {
       if [ "$who" = "$pid" ] || { [ -z "$who" ] && job_alive "$TICK_PID"; }; then
         kill_child "$TICK_PID"
         wait "$TICK_PID" 2>/dev/null || true
-        JOB_RC=$s main=""
+        JOB_RC=$s W_MAIN=""
       elif ! job_alive "$pid"; then
         # it ended about when the tick did: collect its status (an old bash may have handed it to wait -n already)
         JOB_RC=0
         wait "$pid" || JOB_RC=$?
         if [ "$JOB_RC" = 127 ] && [ -z "$who" ]; then JOB_RC=$s; fi
-        main=""
+        W_MAIN=""
       fi
-      if [ -z "$main" ]; then
+      if [ -z "$W_MAIN" ]; then
         read_peak                         # (at once: its scope goes soon after)
-        JOB_ENDED=$(date +%s) spare=""
+        JOB_ENDED=$(date +%s) W_SPARE="" end_killed=$S_KILLED
       fi
     else
       wait "$TICK_PID" 2>/dev/null || true
@@ -1206,9 +1289,9 @@ watch_job() {
     TICK_PID=""
     wake_timeout
     aim_current                           # also gives the check the job's cgroup, if that came late
-    if [ -n "$main" ]; then read_peak look; fi
+    if [ -n "$W_MAIN" ]; then read_peak look; fi
     # what its script left running is stopped too, and watched until it has ended
-    if [ -z "$main" ]; then
+    if [ -z "$W_MAIN" ]; then
       stop_left || break
       LEFT_BEHIND=1
       if [ -z "$S_CAUSE" ]; then begin_stop leftover "$NQ_KILL_AFTER_S" || true; fi
@@ -1218,22 +1301,15 @@ watch_job() {
         break
       fi
     fi
-    # the deadline, and a cancel
-    if [ -n "$main" ] && [ -z "$S_CAUSE" ]; then
-      clock_cs
-      if [ "$CLOCK_CS" -ge $(( dl * 100 )) ] && begin_stop deadline "$NQ_KILL_AFTER_S" "$spare"; then LATE=1; fi
-    fi
-    if [ -e "$Q/running/$CUR_JOB.cancel" ]; then begin_stop cancel "$NQ_KILL_AFTER_S" "$spare" || true; fi
-    kill_due || true
+    watch_due
     # a look at the machine
     mono
     [ "$MONO" -ge "$next" ] || continue
     next=$(( MONO + tick * 100 ))
     if [ -n "$PAUSED_AT" ]; then keep_paused; fi
-    machine_verdict "$( [ -z "$main" ] || echo "$pid" )"   # (once its script has ended, it is not the job's end)
+    machine_verdict "$( [ -z "$W_MAIN" ] || echo "$pid" )"   # (once its script has ended, it is not the job's end)
     verdict=$VERDICT why=$WHY full_ok=$FULL_OK
-    # a cancel that came while the checks ran: a job asked to stop is never paused, and is not preempted
-    if [ -e "$Q/running/$CUR_JOB.cancel" ]; then begin_stop cancel "$NQ_KILL_AFTER_S" "$spare" || true; fi
+    watch_due                             # (a cancel that came while the checks ran: never paused, nor preempted)
     now=$(date +%s)
     if [ -z "$verdict" ]; then
       if [ -n "$PAUSED_AT" ]; then
@@ -1254,13 +1330,36 @@ watch_job() {
     else
       CLEAR_SINCE=""
       PREEMPTED=1 PREEMPT_REASON=$why
-      if ! begin_stop preempt "$(preempt_grace)" "$spare"; then PREEMPTED="" PREEMPT_REASON=""; fi
+      if ! begin_stop preempt "$(preempt_grace)" "$W_SPARE"; then PREEMPTED="" PREEMPT_REASON=""; fi
     fi
     kill_due || true
   done
-  # stopped at its deadline: its status is the deadline's, as its timeout process would give it
-  if [ -n "$LATE" ] && [ "$JOB_RC" != 0 ] && [ "$JOB_RC" != 137 ]; then JOB_RC=124; fi
+  W_ON=""
+  # stopped at its deadline or by a cancel while its script ran: its status is the one its timeout process would give
+  if [ -n "$S_MAIN" ] && { [ "$S_CAUSE" = deadline ] || [ "$S_CAUSE" = cancel ] || [ -n "$CANCEL_SEEN" ]; }; then
+    if [ "$JOB_RC" != 137 ] || [ -z "$end_killed" ]; then JOB_RC=124; fi
+  fi
   if [ "$JOB_ENDED" = 0 ]; then JOB_ENDED=$(date +%s); fi
+}
+# watch_due: what can't wait for the runner's next look at its job, also while a check runs: its deadline (LATE), a
+# cancel (CANCEL_SEEN, when it came while its script ran), and its KILL (until 5 s after the first; then at the looks)
+watch_due() {
+  [ -n "$W_ON" ] || return 0
+  if [ -n "$W_MAIN" ] && [ -z "$S_CAUSE" ]; then
+    clock_cs
+    # (a script that has just ended is not stopped at its deadline: it is collected at the next wake, at once)
+    if [ "$CLOCK_CS" -ge $(( W_DL * 100 )) ] && job_alive "$W_PID" && begin_stop deadline "$NQ_KILL_AFTER_S" "$W_SPARE"; then
+      LATE=1
+    fi
+  fi
+  if [ -e "$Q/running/$CUR_JOB.cancel" ]; then
+    if [ -n "$W_MAIN" ] && job_alive "$W_PID"; then CANCEL_SEEN=1; fi
+    begin_stop cancel "$NQ_KILL_AFTER_S" "$W_SPARE" || true
+  fi
+  if [ -n "$S_CAUSE" ]; then
+    mono
+    if [ -z "$S_KILLED" ] || [ "$MONO" -lt $(( S_KILLED + 500 )) ]; then kill_due || true; fi
+  fi
 }
 
 # preempt_grace: from TERM to KILL when someone needs the machine, never longer than the grace at the window's end
@@ -1306,7 +1405,6 @@ run_job() {
   { echo "0 0 $(boot_id) ${unit:--} ${mark:--}" > "$rec"; } 2>/dev/null || return 1
   CUR_JOB=$b CUR_UNIT=$unit CUR_CG="" CUR_START="" CUR_MARK=$mark
   stop_reset
-  T_JOB=$b; save_stop planned "$end"
   CLEAR_MARK=$mark; CLEAR_AT=$(tick) || CLEAR_AT=0         # nothing has this mark yet
   # (raising one's oom_score_adj needs no privilege; a value below the runner's does, and is then left as it is)
   ( cd "$HOME" && { [ -z "$mark" ] || both "JOB_MARK=$mark"; } \
@@ -1317,6 +1415,7 @@ run_job() {
   pid=$CUR_PID
   CUR_START=$(proc_start "$pid" || echo 0)
   { echo "$pid $CUR_START $(boot_id) ${unit:--} ${mark:--}" > "$rec"; } 2>/dev/null || true
+  T_JOB=$b; save_stop planned "$end"     # (of this run: see save_stop)
   if [ -n "$unit" ]; then
     mono; till=$(( MONO + 1000 ))         # usually some 20 ms; aim_current looks again if it takes longer
     while [ "$MONO" -lt "$till" ]; do
@@ -1432,7 +1531,22 @@ on_runner_signal() {
   stop_current "runner stopped by a signal"
   exit 143
 }
-on_runner_exit() { if [ -n "$CUR_JOB" ]; then stop_current "runner ended unexpectedly"; fi; }
+on_runner_exit() { if [ -n "$CUR_JOB" ]; then stop_current "runner ended unexpectedly"; fi; drop_runner; }
+# $Q/.runner: "<pid> <start time> <boot id> <version>" of the runner that holds the lock (since 2.1.0; a runner that
+# restarts itself keeps its pid). A runner from before 2.1.0 writes none: see cmd_cancel.
+save_runner() {
+  local t
+  t=$(mktemp "$Q/.runner.XXXXXX" 2>/dev/null) || return 0
+  { echo "$$ $(proc_start $$ || echo 0) $(boot_id) $VERSION" > "$t" && mv -f -- "$t" "$Q/.runner"; } 2>/dev/null || rm -f -- "$t"
+}
+drop_runner() { if [ "$(runner_pid)" = "$$" ]; then rm -f -- "$Q/.runner" 2>/dev/null || true; fi; }
+# runner_pid: the pid of the runner $Q/.runner names, if that process is still the one it names
+runner_pid() {
+  local pid="" start="" boot="" ver="" now
+  read -r pid start boot ver _ < <(start_of "$Q/.runner" 256) || true
+  [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] && [ "$boot" = "$(boot_id)" ] && [ "$boot" != unknown ] && now=$(proc_start "$pid") \
+    && [ "$now" = "$start" ] && echo "$pid"
+}
 
 # run_note: " (paused 1h20m; peak memory 3.2 GiB, anon 2.9 GiB)" for the job just run, as far as there is something to
 # say: its peak (its scope's, file cache included), the most anon + shmem seen (", all of its --mem" when that reached
@@ -1486,6 +1600,7 @@ cmd_run() {
   if ! flock -w 10 9; then log "another runner holds the lock; this one exits"; return 0; fi
   trap on_runner_signal TERM INT HUP
   trap on_runner_exit EXIT
+  save_runner
   recover_lost runner
   finish_left || true
   local w state end
@@ -1645,8 +1760,8 @@ cmd_run() {
     left=$(( dl - now ))
     ensure_dirs
     # a request left from an earlier run of that name (a cancel that came as it ended) is not this run's: a cancel of
-    # this one can only come once it is in running/
-    rm -f -- "$Q/running/$b.cancel" 2>/dev/null || true
+    # this one can only come once it is in running/; nor is a stop file left by a runner from before 2.1.0
+    rm -f -- "$Q/running/$b.cancel" "$Q/running/$b.stop" 2>/dev/null || true
     if ! mv "$Q/queue/$b.sh" "$Q/running/$b.sh" 2>/dev/null; then
       # gone (cancelled) between listing and moving: nothing to do. Still there: skip it, or the loop would spin.
       if [ -e "$Q/queue/$pick" ]; then
@@ -1658,7 +1773,6 @@ cmd_run() {
       continue
     fi
     skip_until[$pick]="" skip_s[$pick]=""
-    T_JOB=$b; save_stop planned "$dl"     # (at once: it also tells a cancel that this runner answers its request)
     owner=$(header owner "$Q/running/$b.sh")
     purpose=$(header purpose "$Q/running/$b.sh")
     gpu=""
@@ -1684,9 +1798,9 @@ cmd_run() {
     elif [ -n "$PREEMPTED" ]; then
       requeue "$b" "$s" $(( $(date +%s) - started ))
       continue
-    elif [ -n "$LATE" ] && [ "$JOB_RC" != 0 ] || { [ "$JOB_RC" = 124 ] || [ "$JOB_RC" = 137 ]; } && [ "$JOB_ENDED" -ge $(( dl - 1 )) ]; then
+    elif [ -n "$LATE" ] || { [ "$JOB_RC" = 124 ] || [ "$JOB_RC" = 137 ]; } && [ "$JOB_ENDED" -ge $(( dl - 1 )) ]; then
       # Its deadline didn't move while it was paused: when the machine took more than a quarter of its time, it was the
-      # machine's time that ran out, not the job's, and it goes back in the queue.
+      # machine's time that ran out, not the job's, and it goes back in the queue, whatever it exited with.
       ran=$(( $(date +%s) - started ))
       if [ $(( JOB_PAUSED * 4 )) -gt "$ran" ]; then
         PREEMPT_REASON="paused $(span "$JOB_PAUSED") of $(span "$ran"), so the deadline doesn't count against it"
@@ -1835,17 +1949,18 @@ cmd_add() {
 last_end() { awk -v n="$1" '$2 == "end" && $3 == n && $4 == "rc" { rc = $5; why = ($6 ~ /^[(]/ ? "" : $6) } END { if (rc != "") print rc, why }'; }
 # end_note <job> < runner.log: what the job's last end line says in parentheses (its pause, its memory), if anything
 end_note() { awk -v n="$1" '$2 == "end" && $3 == n && $4 == "rc" { l = $0 } END { if (match(l, /[(][^()]*[)]$/)) print substr(l, RSTART + 1, RLENGTH - 2) }'; }
+# rc_meaning <rc> [<mark>]: what an end means; its mark first, whatever the rc
 rc_meaning() {
   case "$1 ${2:-}" in
-    "0 "*) echo "ok" ;;
     "lost "*) echo "its runner died while it ran (a reboot or a stopped service)" ;;
     *" not-started") echo "it never started: its systemd scope could not be made (its log has the error)" ;;
     *" cancelled") echo "cancelled ($PROG cancel)" ;;
-    "124 at-window-end") echo "stopped at the window's end" ;;
     "137 at-window-end") echo "killed: it did not stop after TERM at the window's end" ;;
-    "124 at-max-runtime") echo "stopped at its max runtime (add --max-runtime; it had started outside the window)" ;;
+    *" at-window-end") echo "stopped at the window's end" ;;
     "137 at-max-runtime") echo "killed: it did not stop after TERM at its max runtime" ;;
+    *" at-max-runtime") echo "stopped at its max runtime (add --max-runtime; it had started outside the window)" ;;
     *" preempted") echo "stopped because the machine got busy, and not put back: a job of the same name was queued meanwhile" ;;
+    "0 "*) echo "ok" ;;
     "124 "*) echo "exit 124, before the window's end (a timeout inside the job, or its scope stopped by the service manager: after an OOM kill, say)" ;;
     "137 "*) echo "killed by SIGKILL before the window's end (often the memory cap or the kernel's OOM killer)" ;;
     *) if [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -gt 128 ]; then echo "killed by signal $(( $1 - 128 ))"; else echo "failed"; fi ;;
@@ -2005,7 +2120,7 @@ cmd_cancel() {
   fi
   # not queued (or the runner took it just now): ask its runner to stop it
   [ -e "$Q/running/$n.sh" ] || die "cancel: $n is not queued or running"
-  local from asked="" till rc why
+  local from asked="" till rc why rp
   writable_log && touch "$Q/runner.log" 2>/dev/null && from=$(wc -l < "$Q/runner.log") || from=0
   # the request is made whole in one step (never removed and written again): a second cancel finds it, and only waits
   if ( set -C; : > "$Q/running/$n.cancel" ) 2>/dev/null; then asked=1
@@ -2019,17 +2134,24 @@ cmd_cancel() {
   exec 8>>"$Q/.lock"
   if flock -n 8; then cancel_lost "$n"; return; fi
   exec 8>&-
-  # A runner from before 2.1.0 doesn't answer the request: it keeps no running/<job>.stop, which a later one writes as
-  # soon as it has moved the job into running/. Stop the job here then, as that one expected.
-  mono; till=$(( MONO + 300 ))
-  while [ ! -e "$Q/running/$n.stop" ] && [ -e "$Q/running/$n.sh" ] && [ "$MONO" -lt "$till" ]; do sleep 0.1; mono; done
-  if [ ! -e "$Q/running/$n.stop" ] && [ -e "$Q/running/$n.sh" ]; then cancel_here "$n"; return; fi
-  # The runner stops it at its next look: wait for that, then for its end.
+  # A runner from before 2.1.0 doesn't answer the request, and names itself in no $Q/.runner: when the lock's holder is
+  # not the runner that file names, it is such a runner (or, for a moment, `add` or `status`: then the lock comes
+  # free), and the job is stopped here, as that runner expects.
+  rp=$(runner_pid) || true
+  if [ -z "$rp" ]; then
+    exec 8>>"$Q/.lock"
+    if flock -w 3 8; then cancel_lost "$n"; return; fi
+    exec 8>&-
+    cancel_here "$n"
+    return
+  fi
+  # The runner stops it as soon as it wakes (within NQ_QUICK_POLL_S, or 0.5 s while a check runs): wait for that, then
+  # for its end.
   mono; till=$(( MONO + (NQ_QUICK_POLL_S + 10) * 100 ))
   until stop_begun "$n" || [ ! -e "$Q/running/$n.sh" ]; do
     mono
     if [ "$MONO" -ge "$till" ]; then
-      echo "$PROG: cancel: the runner has not begun to stop $n within $(( NQ_QUICK_POLL_S + 10 ))s: it isn't answering. The request stands ($Q/running/$n.cancel): it stops the job at its next look" >&2
+      echo "$PROG: cancel: the runner (pid $rp) has not answered: it has not begun to stop $n within $(( NQ_QUICK_POLL_S + 10 ))s. The request stands ($Q/running/$n.cancel): the runner stops the job as soon as it goes on" >&2
       exit 1
     fi
     sleep 0.2
@@ -2064,7 +2186,7 @@ cancel_lost() {
   fi
   mark_lost "$1"
 }
-# cancel_here <job>: stop a job whose runner is from before 2.1.0 (it signalled a cancelled job itself then)
+# cancel_here <job>: stop a job whose runner is from before 2.1.0 (a cancel signalled the job itself then)
 cancel_here() {
   local till
   mono; till=$(( MONO + 300 ))
@@ -2080,6 +2202,7 @@ cancel_here() {
   fi
   job_left || die "cancel: $1 is ending or already lost: none of its processes is left ('$PROG status' shows which)"
   stop_reset
+  STOP_FILE=""                            # (that runner reads none, and would leave it behind)
   stop_job "$NQ_KILL_AFTER_S" "$T_PGID" cancel || die "cancel: did not stop $1: $REFUSED"
   echo "stopped $1; the runner logs its end"
 }

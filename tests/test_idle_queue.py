@@ -1735,7 +1735,7 @@ class IdleQueue(unittest.TestCase):
         self.wait_until(lambda: "got-TERM" in self.job_log(name), 10)
         self.nq("cancel", name)
         self.wait_for_log(f"end {name} rc", 10)
-        self.assertRegex(self.log(), rf"end {name} rc \d+ cancelled")
+        self.assertRegex(self.log(), rf"end {name} rc (124|137) cancelled")    # (as its timeout process gave it)
         self.assertNotIn(f"preempted {name}", self.log())
         self.assertFalse((self.q / "queue" / f"{name}.sh").exists())
         self.stop(runner)
@@ -2401,7 +2401,7 @@ class IdleQueue(unittest.TestCase):
                     self.assertIn(f"{name} is already being cancelled; someone needs the machine", self.log())
                 else:
                     self.assertEqual(got, ["TERM", "saved"])
-                self.assertRegex(self.log(), rf"end {name} rc \d+ cancelled")
+                self.assertRegex(self.log(), rf"end {name} rc (124|137) cancelled")
                 self.assertEqual(self.log().count(f"paused {name}:"), int(case != "at-deadline"))  # not again once cancelled
                 self.assertNotIn("size its --mem", self.nq("wait", name).stdout)
                 self.stop(runner)
@@ -2441,8 +2441,8 @@ class IdleQueue(unittest.TestCase):
                     runner.send_signal(signal.SIGTERM)
                 self.wait_until(lambda: "saved" in text(saved) if saved.exists() else False, 20, "it never saved")
                 if case == "cancel":
-                    self.assertRegex(cancel.communicate(timeout=60)[0], rf"^stopped {name}: it ended rc 1 cancelled")
-                    self.wait_for_log(f"end {name} rc 1 cancelled", 10)
+                    self.assertRegex(cancel.communicate(timeout=60)[0], rf"^stopped {name}: it ended rc 124 cancelled")
+                    self.wait_for_log(f"end {name} rc 124 cancelled", 10)
                 elif case == "preempt":
                     self.wait_for_log(f"preempted {name} after", 10)
                 else:
@@ -2475,7 +2475,7 @@ class IdleQueue(unittest.TestCase):
         self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
         log = self.log()
         self.assertIn(f"resumed {name} after", log)
-        self.assertRegex(log, rf"end {name} rc 1 cancelled")
+        self.assertRegex(log, rf"end {name} rc 124 cancelled")
         self.assertFalse((self.q / "running" / f"{name}.cancel").exists())
         self.stop(runner)
 
@@ -2562,7 +2562,7 @@ class IdleQueue(unittest.TestCase):
                 self.wait_until(lambda: len(text(self.checks).splitlines()) > n0, 10, "no check began")
                 time.sleep(0.5)
                 out = self.start("cancel", name).communicate(timeout=60)[0]
-                self.assertRegex(out, rf"^stopped {name}: it ended rc 1 cancelled")
+                self.assertRegex(out, rf"^stopped {name}: it ended rc 124 cancelled")
                 self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
                 log = self.log()
                 self.assertNotIn(f"paused {name}", log)
@@ -2582,7 +2582,7 @@ class IdleQueue(unittest.TestCase):
         outs = [c.communicate(timeout=60)[0] for c in cancels]
         for c, out in zip(cancels, outs):
             self.assertEqual(c.returncode, 0, out)
-            self.assertRegex(out, rf"^stopped {name}: it ended rc 1 cancelled")
+            self.assertRegex(out, rf"^stopped {name}: it ended rc 124 cancelled")
         self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
         self.assertEqual(self.log().count(f"cancel {name}: stopping it"), 1)
         self.stop(runner)
@@ -2599,7 +2599,7 @@ class IdleQueue(unittest.TestCase):
         self.wait_until(lambda: saved.exists() and "TERM" in text(saved), 15, "the cancel's TERM never came")
         runner.kill()
         runner.wait(timeout=10)
-        self.assertRegex(text(self.q / "running" / f"{name}.stop"), r"^\d+ \d+ cancel\n$")
+        self.assertRegex(text(self.q / "running" / f"{name}.stop"), r"^\d+ \d+ cancel termed \d+[.]\d+\n$")
         runner = self.start("run")
         self.wait_for_log(f"end {name} rc lost", 20)
         cancel.communicate(timeout=60)
@@ -2615,6 +2615,178 @@ class IdleQueue(unittest.TestCase):
         self.run_window()
         self.assertRegex(self.log(), rf"end {name} rc 0(?! cancelled)")
         self.assertIn("ran", self.job_log(name))
+
+    def test_a_job_stopped_at_its_deadline_or_cancelled_ends_as_its_timeout_would_have_ended_it(self) -> None:
+        """Once its deadline or a cancel has TERMed a job whose script still ran, its end is the stop's, as a timeout
+        process at its deadline gave it before 2.1.0 (rc 124; 137 after its KILL), whatever the script then exits with:
+        one that exits 0 on TERM is not recorded as done. Paused for over a quarter of its run, it goes back in the
+        queue all the same."""
+        for case in ("deadline", "cancel", "paused"):
+            with self.subTest(case=case):
+                shutil.rmtree(self.q, ignore_errors=True)
+                self.idle_setup(settle=0, preempt_grace=4, kill_after=6, extra="NQ_RESUME_AFTER_S=60\n")
+                ready, once = self.tmp / f"ready-z{case[0]}", self.tmp / f"once-z{case[0]}"
+                body = (f"[ -e {once} ] && exit 0\n: > {once}\n"         # (run again once put back, it ends at once)
+                        f"trap 'exit 0' TERM\n: > {ready}\nsleep 300 & wait\n")
+                name = self.add(f"z{case[0]}", body, *(() if case == "cancel" else ("--max-runtime", "4s")), pause=True)
+                runner = self.start("run")
+                self.wait_until(ready.exists, 20, "the job never started")
+                if case == "paused":
+                    self.set_machine("busy")
+                    self.wait_for_log(f"preempted {name} after", 20)
+                    self.assertIn("so the deadline doesn't count against it", self.log())
+                    self.set_machine("idle")
+                    self.wait_for_log(f"end {name} rc 0", 30)            # (its second run)
+                else:
+                    mark = "cancelled" if case == "cancel" else "at-max-runtime"
+                    if case == "cancel":
+                        out = self.start("cancel", name).communicate(timeout=60)[0]
+                        self.assertRegex(out, rf"^stopped {name}: it ended rc 124 cancelled")
+                    self.wait_for_log(f"end {name} rc 124 {mark}", 20)
+                    self.assertTrue(list((self.q / "done").glob(f"{name}.*.rc124-{mark}.sh")))
+                    self.assertRegex(self.nq("wait", name).stdout,
+                                     rf"ended rc 124 \((cancelled|stopped at its max runtime) ")
+                self.stop(runner)
+
+    # a job that takes its TERMs and runs on, writing the time of each to the file it is given
+    STUBBORN = ("import signal, sys, time\nlog = sys.argv[1]\n"
+                "signal.signal(signal.SIGTERM, lambda s, f: open(log, 'a').write('TERM %.2f\\n' % time.time()))\n"
+                "open(sys.argv[2], 'w').close()\nwhile True: time.sleep(0.1)\n")
+
+    def stubborn(self, tag: str, *extra: str) -> tuple[str, Path, Path]:
+        py, log, ready = self.tmp / f"stubborn-{tag}.py", self.tmp / f"terms-{tag}", self.tmp / f"ready-{tag}"
+        py.write_text(self.STUBBORN)
+        return self.add(tag, f"exec python3 -I {py} {log} {ready}\n", *extra, pause=True), log, ready
+
+    def slow_check(self, seconds: int) -> None:
+        stub = self.tmp / "idle-check"
+        stub.write_text(text(stub).replace("  idle)", f'  slowidle) sleep {seconds}; echo "slow"; exit 0 ;;\n  idle)'))
+
+    def test_a_slow_check_holds_up_neither_the_deadline_nor_the_kill(self) -> None:
+        """A check that takes long (30 s here, within its timeout) delays nothing that falls due meanwhile: the job's
+        TERM comes at its deadline, its KILL NQ_KILL_AFTER_S later, and its end is logged then, the check being
+        dropped (its result would not count). The job's timeout process, a backstop 60 s further on, plays no part."""
+        self.idle_setup(settle=0, preempt_grace=3, kill_after=3, extra="NQ_RESUME_AFTER_S=60\nNQ_IDLE_TIMEOUT_S=40\n")
+        self.slow_check(30)
+        name, terms, ready = self.stubborn("sk", "--max-runtime", "4s")
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        deadline = int(text(self.q / "running" / f"{name}.stop").split()[0])
+        n0 = len(text(self.checks).splitlines())
+        self.set_machine("slowidle")
+        self.wait_until(lambda: len(text(self.checks).splitlines()) > n0, 10, "no check began")
+        self.assertLess(time.time(), deadline - 0.5, "the check began too late to hold anything up")
+        self.wait_for_log(f"end {name} rc", 15)
+        got = self.events(terms)
+        self.assertEqual([e for e, _ in got], ["TERM"], got)
+        self.assertLess(got[0][1] - deadline, 1.0, "its TERM waited for the check")
+        self.assertLess(time.time() - deadline, 3 + 2.0, "its KILL, or its end, waited for the check")
+        self.assertIn(f"end {name} rc 137 at-max-runtime", self.log())
+        self.stop(runner)
+
+    def test_a_cancel_is_answered_while_a_long_check_runs(self) -> None:
+        """A cancel that comes while the runner waits for a check that takes longer than a cancel waits for an answer
+        (NQ_QUICK_POLL_S + 10 s) is answered at once: the job gets its TERM, and the cancel says how it ended."""
+        self.idle_setup(settle=0, preempt_grace=4, kill_after=10,
+                        extra="NQ_RESUME_AFTER_S=60\nNQ_IDLE_TIMEOUT_S=30\nNQ_QUICK_POLL_S=1\n")
+        self.slow_check(20)
+        cmd, saved, ready = self.timed("lc", 1)
+        name = self.add("lc", f"exec {cmd}\n", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        n0 = len(text(self.checks).splitlines())
+        self.set_machine("slowidle")
+        self.wait_until(lambda: len(text(self.checks).splitlines()) > n0, 10, "no check began")
+        time.sleep(0.5)
+        t0 = time.monotonic()
+        c = self.nq("cancel", name, check=False)
+        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+        self.assertRegex(c.stdout, rf"^stopped {name}: it ended rc 124 cancelled")
+        self.assertLess(time.monotonic() - t0, 6)
+        self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
+        self.stop(runner)
+
+    def test_a_job_that_is_stopping_is_checked_only_while_a_check_can_end_before_its_kill(self) -> None:
+        """While a job stops, a check's verdict can only bring its KILL sooner (as at a deadline before 2.1.0): the
+        checks go on as before while one can end before the KILL (it may take NQ_IDLE_TIMEOUT_S + 2 s), and then stop.
+        Here the KILL is 8 s after the deadline, and a check takes up to 4 s."""
+        for quick in (False, True):
+            with self.subTest(quick=quick):
+                shutil.rmtree(self.q, ignore_errors=True)
+                self.idle_setup(settle=0, preempt_grace=8, kill_after=8, extra="NQ_RESUME_AFTER_S=60\n")
+                if quick:
+                    self.quick_setup("idle")
+                name, terms, ready = self.stubborn(f"nc{int(quick)}", "--max-runtime", "3s")
+                runner = self.start("run")
+                self.wait_until(ready.exists, 20, "the job never started")
+                deadline = int(text(self.q / "running" / f"{name}.stop").split()[0])
+                self.wait_for_log(f"end {name} rc 137 at-max-runtime", 20)
+                full = [int(ln.split()[0]) - deadline for ln in text(self.checks).splitlines()]
+                self.assertTrue([t for t in full if t < 0], "it was never checked while it ran")
+                self.assertTrue([t for t in full if 1 <= t <= 4], f"never checked while it stopped: {full}")
+                self.assertEqual([t for t in full if t >= 5], [], "a check that could not end before the KILL")
+                if quick:
+                    q = [float(ln.split()[0]) - deadline for ln in text(self.quick_log).splitlines()]
+                    self.assertTrue([t for t in q if 1 <= t < 3.5], q)
+                    self.assertEqual([t for t in q if t >= 4.6], [], q)
+                self.stop(runner)
+
+    def test_a_cancel_waits_for_a_runner_that_is_stalled_and_its_request_stands(self) -> None:
+        """A runner that has stopped answering (stopped here, as if before it wrote the job's .stop) is still the one
+        that holds the lock, as $Q/.runner says: a cancel doesn't stop the job behind its back, nor say it can't be
+        verified. It says the runner hasn't answered, and leaves its request, which the runner acts on once it goes on."""
+        self.idle_setup(settle=0, preempt_grace=4, kill_after=10, extra="NQ_RESUME_AFTER_S=60\nNQ_QUICK_POLL_S=1\n")
+        cmd, saved, ready = self.timed("sl", 1)
+        name = self.add("sl", f"exec {cmd}\n", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        self.assertEqual(text(self.q / ".runner").split()[0], str(runner.pid))
+        os.kill(runner.pid, signal.SIGSTOP)
+        try:
+            (self.q / "running" / f"{name}.stop").unlink()
+            c = self.nq("cancel", name, check=False)
+        finally:
+            os.kill(runner.pid, signal.SIGCONT)
+        self.assertEqual(c.returncode, 1, c.stdout + c.stderr)
+        self.assertRegex(c.stderr, rf"the runner \(pid {runner.pid}\) has not answered: .* The request stands")
+        self.assertFalse(saved.exists(), "the cancel signalled the job itself")
+        self.wait_for_log(f"end {name} rc 124 cancelled", 20)
+        self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
+        self.stop(runner)
+        self.assertFalse((self.q / ".runner").exists())
+
+    def test_a_cancel_stops_the_job_itself_under_a_runner_from_before_2_1(self) -> None:
+        """A runner from before 2.1.0 doesn't answer a cancel's request, and names itself nowhere: when the lock's holder
+        is not the runner $Q/.runner names (none, or one that has ended), the cancel stops the job itself, as that runner
+        expects, and leaves no running/<job>.stop behind (that runner would not clear it)."""
+        def start_time(pid: int) -> str:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        for record in ("none", "ended"):
+            with self.subTest(record=record):
+                shutil.rmtree(self.q, ignore_errors=True)
+                self.open_for(300, kill_after=6)
+                (self.q / "running").mkdir(parents=True)
+                cmd, saved, ready = self.timed(f"o{record[0]}", 1)
+                job = subprocess.Popen(["timeout", "1000", *cmd.split()], start_new_session=True)
+                self.procs.append(job)
+                self.wait_until(ready.exists, 10, "the job never started")
+                (self.q / "running" / "50_old.sh").write_text("true\n")
+                (self.q / "running" / "50_old.pid").write_text(f"{job.pid} {start_time(job.pid)} {boot} - -\n")
+                if record == "ended":
+                    (self.q / ".runner").write_text(f"{job.pid} 1 {boot} 2.1.0\n")    # (that pid, but not that process)
+                holder = subprocess.Popen(["flock", str(self.q / ".lock"), "sleep", "60"])
+                self.procs.append(holder)
+                self.wait_until(lambda: subprocess.run(["flock", "-n", str(self.q / ".lock"), "true"]).returncode != 0,
+                                10, "the lock was never taken")
+                c = self.nq("cancel", "50_old", check=False)
+                holder.kill()
+                holder.wait()
+                self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+                self.assertIn("stopped 50_old; the runner logs its end", c.stdout)
+                self.assertEqual([e for e, _ in self.events(saved)], ["TERM", "saved"])
+                self.assertFalse((self.q / "running" / "50_old.stop").exists())
+                job.wait(timeout=10)
 
     def test_file_cache_at_its_mem_is_not_taken_for_running_out_of_it(self) -> None:
         """A job that reads more than its --mem of files fills its scope with file cache, which memory.peak counts and
@@ -3052,8 +3224,73 @@ class StopTargets(unittest.TestCase):
         other = subprocess.Popen(["sleep", "8"], start_new_session=True)
         out = self.sh(f'try 50_a "" "$(cgroup_of $$)" {other.pid} "$(proc_start {other.pid})"')
         signals = {line for line in out.splitlines() if line.startswith("KILL")}
-        self.assertEqual(signals, {f"KILL -TERM {other.pid}", f"KILL -KILL {other.pid}"})
+        # (its process group is held still while it gets its TERM: see the next test)
+        self.assertEqual(signals, {f"KILL -STOP -- -{other.pid}", f"KILL -TERM {other.pid}", f"KILL -CONT -- -{other.pid}",
+                                   f"KILL -KILL {other.pid}"})
         other.wait()
+
+    def test_a_term_goes_out_with_the_job_held_still(self) -> None:
+        """A process the job starts while its TERMs go out gets one too: without a scope its process group is stopped
+        in one step first, and continued in one step after; a scope is frozen (cgroup.freeze) and thawed. No other
+        signal is held so."""
+        out = self.sh('proc; aim 50_a "" "" "$P" "$(proc_start $P)"; signal_job TERM; signal_job KILL; echo "P $P"')
+        pid = re.search(r"^P (\d+)$", out, re.M).group(1)
+        self.assertEqual([x.replace(pid, "P") for x in out.splitlines() if x.startswith("KILL")],
+                         ["KILL -STOP -- -P", "KILL -TERM P", "KILL -CONT -- -P", "KILL -KILL P"])
+        # a stop's TERMs are on record as sent ("termed") before the job, held still, can act on one: a runner killed
+        # once the job has begun to save can't leave a stop that the next one begins again
+        out = self.sh('mkdir -p "$Q/running"; proc; : > "$Q/running/50_a.sh"; S=$(proc_start $P)\n'
+                      'echo "$P $S $(boot_id) - -" > "$Q/running/50_a.pid"\n'
+                      'eval "orig_$(declare -f save_stop)"\n'
+                      'save_stop() { orig_save_stop "$@"; echo "SAVED $(cut -d" " -f4 "$Q/running/50_a.stop")"; }\n'
+                      'aim 50_a "" "" "$P" "$S"; begin_stop deadline 5; echo "P $P"')
+        pid = re.search(r"^P (\d+)$", out, re.M).group(1)
+        self.assertEqual([x.replace(pid, "P") for x in out.splitlines() if x.startswith(("KILL", "SAVED"))],
+                         ["SAVED terming", "KILL -STOP -- -P", "KILL -TERM P", "SAVED termed", "KILL -CONT -- -P"])
+        if not scopes_usable():
+            self.skipTest("needs systemd user scopes")
+        qtag = subprocess.run(["cksum"], input=str(self.tmp / "q"), capture_output=True, text=True).stdout.split()[0]
+        unit = f"idle-queue-job-{qtag}-50_a-20261212000000.scope"
+        job = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "sleep", "20"])
+        try:
+            self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", unit], capture_output=True)
+            out = self.sh(f'for i in 1 2 3 4 5 6 7 8 9 10; do CG=$(cgroup_of {job.pid}); [[ $CG != */"$U" ]] || break; '
+                          'command sleep 0.2; done\n'
+                          'E="/sys/fs/cgroup$CG/cgroup.events"\n'
+                          # (what the sweep sees: job_procs runs once the scope is frozen)
+                          f'job_procs() {{ sed -n "s/^frozen /DURING /p" "$E" >> "$HOME/fz"; echo {job.pid}; }}\n'
+                          'aim 50_a "$U" "$CG" "" ""; signal_job TERM; cat "$HOME/fz"; sed -n "s/^frozen /AFTER /p" "$E"')
+            self.assertEqual([x for x in out.splitlines() if x.startswith(("KILL", "DURING", "AFTER"))],
+                             [f"KILL -TERM {job.pid}", "DURING 1", "AFTER 0"])
+        finally:
+            job.kill()
+            job.wait()
+
+    def test_a_stop_is_taken_over_only_once_all_its_terms_went_out_and_only_by_its_own_run(self) -> None:
+        """running/<job>.stop says "terming" while the TERMs go out and "termed" once they all have. A runner that takes
+        over a job whose runner died finishes a "termed" stop without a second TERM, but begins a "terming" one again
+        (some of its processes may have had none). A .stop of another run of the job (not the "<pid>.<start>" that
+        running/<job>.pid names), or of no known form, is ignored."""
+        out = self.sh(
+            'mkdir -p "$Q/running"; proc; : > "$Q/running/50_a.sh"; S=$(proc_start $P)\n'
+            'echo "$P $S $(boot_id) - -" > "$Q/running/50_a.pid"\n'
+            # as the TERMs go out, and after
+            'saved() { cut -d" " -f3- "$Q/running/50_a.stop" | sed "s/$P[.]$S/RUN/"; }\n'
+            '( signal_job() { if [ "$1" = TERM ]; then echo "SENDING $(saved)"; fi; }\n'
+            '  aim 50_a "" "" "$P" "$S"; begin_stop deadline 5; echo "SENT $(saved)" )\n'
+            'now=$(date +%s)\n'
+            'for st in "preempt terming $P.$S" "preempt termed $P.$S" "preempt termed 1.2" "preempt"; do\n'
+            '  echo "$now $(( now + 100 )) $st" > "$Q/running/50_a.stop"\n'
+            '  load_stop 50_a; stop_begun 50_a && b=yes || b=no; echo "LOADED ${S_CAUSE:-none} begun=$b ${st/$P.$S/RUN}"\n'
+            '  aim 50_a "" "" "$P" "$S"; begin_stop lost 5\n'
+            'done\necho "P $P"')
+        pid = re.search(r"^P (\d+)$", out, re.M).group(1)
+        got = [x.replace(pid, "P") for x in out.splitlines() if x.startswith(("SENDING", "SENT", "LOADED", "KILL -TERM"))]
+        self.assertEqual(got, ["SENDING deadline terming RUN", "SENT deadline termed RUN",
+                               "LOADED none begun=yes preempt terming RUN", "KILL -TERM P",
+                               "LOADED preempt begun=yes preempt termed RUN",
+                               "LOADED none begun=no preempt termed 1.2", "KILL -TERM P",
+                               "LOADED none begun=no preempt", "KILL -TERM P"])
 
     def signals(self, body: str, **more: str) -> set[str]:
         out = self.sh(body, **more)
@@ -3204,12 +3441,15 @@ class StopTargets(unittest.TestCase):
                         time.sleep(0.05)
                 out = self.sh(f'try 50_a "" "" {other.pid} "$(proc_start {other.pid})"')
                 sent = [x for x in out.splitlines() if x.startswith("KILL")]
-                want = {f"KILL -TERM {other.pid}", f"KILL -KILL {other.pid}"}
+                # (its process group is held still around its TERM: see test_a_term_goes_out_with_the_job_held_still)
+                want = {f"KILL -TERM {other.pid}", f"KILL -KILL {other.pid}", f"KILL -STOP -- -{other.pid}",
+                        f"KILL -CONT -- -{other.pid}"}
                 if paused:                                          # (here no signal arrives: it stays stopped)
                     want.add(f"KILL -CONT {other.pid}")
                     term = sent.index(f"KILL -TERM {other.pid}")
-                    self.assertEqual(sent[term - 1:term + 2],
-                                     [f"KILL -CONT {other.pid}", f"KILL -TERM {other.pid}", f"KILL -CONT {other.pid}"])
+                    self.assertEqual(sent[term - 2:term + 3],
+                                     [f"KILL -CONT {other.pid}", f"KILL -STOP -- -{other.pid}", f"KILL -TERM {other.pid}",
+                                      f"KILL -CONT -- -{other.pid}", f"KILL -CONT {other.pid}"])
                     self.assertLess(term, sent.index(f"KILL -KILL {other.pid}"))
                 self.assertEqual(set(sent), want)
 
@@ -3240,12 +3480,29 @@ class StopTargets(unittest.TestCase):
         self.assertIn("LOG stopped what 50_a left running in the background", out)
 
     def test_a_job_stopped_at_its_deadline_is_recorded_so_whatever_its_own_status(self) -> None:
-        for own, recorded in ((3, 124), (143, 124), (137, 137), (0, 0)):
+        # as its timeout process gave it: 124, or 137 once it had sent the KILL; a script that had ended before the
+        # deadline's TERM (S_MAIN empty) keeps its own
+        for own, killed, main, recorded in ((3, "", 1, 124), (143, "", 1, 124), (0, "", 1, 124), (137, 1, 1, 137),
+                                            (137, "", 1, 124), (0, "", "", 0), (3, "", "", 3)):
             out = self.sh('NQ_IDLE_POLL_S=0; idle_on() { true; }; idle_check() { false; }; target_ok() { true; }\n'
-                          'begin_stop() { S_CAUSE=$1; }; kill_due() { :; }\n'
+                          f'begin_stop() {{ S_CAUSE=$1 S_MAIN={main}; }}\n'
+                          f'kill_due() {{ if [ -n "$S_CAUSE" ]; then S_KILLED=${{S_KILLED:-{killed}}}; fi; }}\n'
                           f'( command sleep 1; exit {own} ) & CUR_JOB=50_a LATE="" PREEMPTED=""\n'
                           'watch_job $! "$(date +%s)"; echo "rc=$JOB_RC late=$LATE preempted=$PREEMPTED"')
-            self.assertIn(f"rc={recorded} late=1 preempted=\n", out, own)
+            self.assertIn(f"rc={recorded} late=1 preempted=\n", out, (own, killed, main))
+
+    def test_an_end_means_what_its_mark_says_whatever_its_rc(self) -> None:
+        # (an end recorded with rc 0 and a mark: by a runner from 2.1.0's reviews, or by hand)
+        out = self.sh('for e in "0 cancelled" "0 at-max-runtime" "0 at-window-end" "1 at-window-end" "137 at-window-end" '
+                      '"0 not-started" "0" "124"; do echo "$e: $(rc_meaning $e)"; done')
+        self.assertEqual(out.splitlines(), [
+            "0 cancelled: cancelled (idle-queue cancel)",
+            "0 at-max-runtime: stopped at its max runtime (add --max-runtime; it had started outside the window)",
+            "0 at-window-end: stopped at the window's end", "1 at-window-end: stopped at the window's end",
+            "137 at-window-end: killed: it did not stop after TERM at the window's end",
+            "0 not-started: it never started: its systemd scope could not be made (its log has the error)", "0: ok",
+            "124: exit 124, before the window's end (a timeout inside the job, or its scope stopped by the service "
+            "manager: after an OOM kill, say)"])
 
     def test_systemd_has_nothing_to_expand_in_what_starts_a_job(self) -> None:
         # newer versions expand ${...} in a scope's arguments; older ones don't know the option that turns it off
