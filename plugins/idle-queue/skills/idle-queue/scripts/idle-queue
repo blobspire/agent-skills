@@ -7,7 +7,7 @@
 # date (or uutils), find, awk, cmp and ps, flock and timeout.
 #
 #   idle-queue add <script> --owner WHO --purpose TEXT [--name NAME] [--priority NN] [--needs TEXT]
-#                           [--max-runtime DURATION] [--night-only]
+#                           [--max-runtime DURATION] [--night-only] [--mem SIZE] [--no-pause]
 #   idle-queue wait <job>                 block until the job ends, then print its rc and the end of its log (or until it
 #                                         was preempted three times)
 #   idle-queue cancel <job>               drop a queued job, or stop a running one
@@ -21,7 +21,8 @@
 #   idle-queue run                        the runner (the timer starts it at the window's start and after boot;
 #                                         with an idle check it stays up)
 #   idle-queue install [--start HH:MM] [--stop HH:MM] [--dir DIR] [--policy TEXT] [--memory-max SIZE]
-#                      [--nice N] [--idle-check CMD] [--idle-settle DURATION] [--no-enable]
+#                      [--nice N] [--idle-check CMD] [--idle-quick-check CMD] [--idle-settle DURATION]
+#                      [--mem-keep SIZE] [--mem-default SIZE] [--no-enable]
 #   idle-queue migrate [--undo]           move an installed night-queue (this tool's name before 2.0.0) to the new name,
 #                                         with its jobs, logs and settings; --undo goes back to the old version
 #   idle-queue uninstall
@@ -33,7 +34,7 @@ if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${
   exit 1
 fi
 shopt -s inherit_errexit 2>/dev/null || true
-VERSION=2.0.0
+VERSION=2.1.0
 # The names: this tool was night-queue before 2.0.0. `migrate` moves an install to the new name and leaves the old ones
 # as links, so the old command, folder, settings file and units still lead here.
 UNIT="idle-queue"
@@ -104,6 +105,15 @@ NQ_MAX_RUNTIME_S=14400  # a job started outside the window stops after this, unl
 NQ_PREEMPT_KILL_AFTER_S=20  # after TERM, a job stopped because someone needs the machine gets this long before KILL
 NQ_IDLE_LOG_S=300    # the idle check's changes of result are logged at most this often (status always shows it)
 NQ_JOB_SCOPE=auto    # auto: each job runs in its own transient systemd scope when it can; off: by process group only
+NQ_IDLE_QUICK_CHECK=""  # a light idle check, run every NQ_QUICK_POLL_S while a job runs or is paused, never to start one
+NQ_QUICK_POLL_S=5    # how often the quick check and the memory floor are looked at while a job runs or is paused
+NQ_RESUME_AFTER_S=120  # a paused job goes on once the idle check has passed this long without a break
+NQ_MEM_KEEP=""       # memory to keep free (8G, say): a job starts once its --mem plus this is available, and a running
+                     # job stops when less than this is. Empty: the runner leaves memory to the idle check
+NQ_MEM_DEFAULT=""    # what a job added without --mem is taken to need, to start (empty: nothing)
+NQ_OOM_SCORE_ADJ=500 # each job's oom_score_adj, so the kernel's OOM killer takes it before anyone's session (empty:
+                     # left as it is)
+NQ_MEMINFO=/proc/meminfo  # where MemAvailable is read
 # The file can be gone since it was looked up (someone moves or restores it): look again. A runner that was given a
 # settings file, as the units do, waits for it a little and then gives up. It never goes by the defaults instead: they
 # are another queue, in another folder, with no idle check.
@@ -124,7 +134,7 @@ elif [ -n "$_named" ]; then
   exit 2
 fi
 for _v in NQ_POLL_S NQ_MIN_LEFT_S NQ_KILL_AFTER_S NQ_IDLE_SETTLE_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S \
-    NQ_PREEMPT_KILL_AFTER_S NQ_IDLE_LOG_S; do
+    NQ_PREEMPT_KILL_AFTER_S NQ_IDLE_LOG_S NQ_QUICK_POLL_S NQ_RESUME_AFTER_S; do
   # a leading zero would make bash arithmetic read the number as octal
   if [[ ${!_v} =~ ^0+[0-9]{1,9}$ ]]; then printf -v "$_v" '%d' "$(( 10#${!_v} ))"; fi
 done
@@ -163,15 +173,23 @@ check_settings() {
   e=$(tod "$NQ_STOP") || exit 2
   [ "$s" -ne "$e" ] || die "the window's start and stop are the same time ($NQ_START)"
   for v in NQ_POLL_S NQ_MIN_LEFT_S NQ_KILL_AFTER_S NQ_IDLE_SETTLE_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S \
-      NQ_PREEMPT_KILL_AFTER_S NQ_IDLE_LOG_S; do
+      NQ_PREEMPT_KILL_AFTER_S NQ_IDLE_LOG_S NQ_QUICK_POLL_S NQ_RESUME_AFTER_S; do
     [[ ${!v} =~ ^[0-9]{1,9}$ ]] || die "$v must be a whole number of seconds, not '${!v}'"
   done
-  for v in NQ_POLL_S NQ_KILL_AFTER_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S NQ_PREEMPT_KILL_AFTER_S; do
+  for v in NQ_POLL_S NQ_KILL_AFTER_S NQ_IDLE_POLL_S NQ_IDLE_TIMEOUT_S NQ_MAX_RUNTIME_S NQ_PREEMPT_KILL_AFTER_S \
+      NQ_QUICK_POLL_S; do
     [ "${!v}" -ge 1 ] || die "$v must be at least 1"
   done
   [[ $NQ_NICE =~ ^-?[0-9]+$ ]] && [ "$NQ_NICE" -ge -20 ] && [ "$NQ_NICE" -le 19 ] || die "NQ_NICE must be -20 to 19"
-  [[ $NQ_IDLE_CHECK != *[$'\n\r']* ]] || die "NQ_IDLE_CHECK is one line"
+  for v in NQ_IDLE_CHECK NQ_IDLE_QUICK_CHECK; do
+    [[ ${!v} != *[$'\n\r']* ]] || die "$v is one line"
+  done
   [[ $NQ_JOB_SCOPE =~ ^(auto|off)$ ]] || die "NQ_JOB_SCOPE is auto or off, not '$NQ_JOB_SCOPE'"
+  for v in NQ_MEM_KEEP NQ_MEM_DEFAULT; do
+    [ -z "${!v}" ] || bytes "${!v}" > /dev/null || die "$v is a size like 8G (K, M, G or T: binary units), not '${!v}'"
+  done
+  [[ -z $NQ_OOM_SCORE_ADJ || ( $NQ_OOM_SCORE_ADJ =~ ^-?[0-9]{1,4}$ && 10#${NQ_OOM_SCORE_ADJ#-} -le 1000 ) ]] \
+    || die "NQ_OOM_SCORE_ADJ is -1000 to 1000, or empty, not '$NQ_OOM_SCORE_ADJ'"
 }
 
 # at_epoch <YYYY-MM-DD> <HH:MM[:SS]>: that wall-clock time as a Unix time. A time that doesn't exist that day (the
@@ -236,6 +254,17 @@ max_runtime() {
   m=$(header max-runtime "$1")
   if [[ $m =~ ^[1-9][0-9]{0,8}$ ]]; then echo "$m"; else echo "$NQ_MAX_RUNTIME_S"; fi
 }
+# pausable <job file>: the job was added to be paused, not stopped, while the machine is busy (`# pause: yes`, which
+# `add` writes unless --no-pause). Jobs queued before 2.1.0 have no such line: they are stopped, as they always were.
+pausable() { [ "$(header pause "$1")" = yes ]; }
+# job_mem <job file>: the memory the job said it needs (add --mem), in bytes; nothing when it didn't say
+job_mem() {
+  local m
+  m=$(header mem "$1")
+  if [[ $m =~ ^[1-9][0-9]{0,15}$ ]]; then echo "$m"; fi
+}
+# mem_need <job file>: what the job needs to start, besides the floor: its --mem, or NQ_MEM_DEFAULT
+mem_need() { local m; m=$(job_mem "$1"); echo "${m:-$MEM_DEFAULT_B}"; }
 # read_history: what runner.log says about the queued jobs since each was last queued. Sets PRE_N[job] (times it was
 # preempted), PRE_NEW[job] (those since the last window opened), PRE_WHY[job] (when and why it last was) and STUCK[job]
 # (why the last try to start it failed). A window is told by its end, so a runner that starts again inside one doesn't
@@ -292,6 +321,44 @@ span() {
   elif [ $(( s % 3600 / 60 )) -eq 0 ]; then echo "$(( s / 3600 ))h"
   else echo "$(( s / 3600 ))h$(( s % 3600 / 60 ))m"; fi
 }
+# bytes <size>: a size (1234, 512M, 8G, 1.5T: K, M, G and T are binary units) in bytes; fails on anything else, on 0
+# and on more than 64 TiB
+bytes() {
+  local n u=1 d f max=70368744177664
+  [[ $1 =~ ^([0-9]{1,15})([.]([0-9]{1,3}))?([KMGTkmgt]?)$ ]] || return 1
+  n=$(( 10#${BASH_REMATCH[1]} )) f=${BASH_REMATCH[3]}
+  case ${BASH_REMATCH[4]} in [Kk]) u=1024 ;; [Mm]) u=1048576 ;; [Gg]) u=1073741824 ;; [Tt]) u=1099511627776 ;; esac
+  [ "$n" -le $(( max / u )) ] || return 1
+  d=$(( n * u ))
+  if [ -n "$f" ]; then d=$(( d + 10#$f * u / 10 ** ${#f} )); fi
+  [ "$d" -gt 0 ] && [ "$d" -le "$max" ] || return 1
+  echo "$d"
+}
+# size_h <bytes>: for people, rounded down (6.2 GiB, 8 GiB, 300 MiB)
+size_h() {
+  local b=$1 g=1073741824 t
+  if [ "$b" -lt "$g" ]; then echo "$(( b / 1048576 )) MiB"; return 0; fi
+  t=$(( b * 10 / g ))
+  if [ $(( t % 10 )) = 0 ]; then echo "$(( t / 10 )) GiB"; else echo "$(( t / 10 )).$(( t % 10 )) GiB"; fi
+}
+# meminfo <field>: that field of NQ_MEMINFO (MemAvailable, MemTotal) in bytes; fails when it can't be read
+meminfo() {
+  local k v _r
+  { while read -r k v _r; do
+      if [ "$k" = "$1:" ] && [[ $v =~ ^[0-9]{1,15}$ ]]; then echo $(( v * 1024 )); return 0; fi
+    done < "$NQ_MEMINFO"; } 2>/dev/null || true
+  return 1
+}
+# The memory settings in bytes: MEM_KEEP_B (empty when the runner doesn't manage memory) and MEM_DEFAULT_B. A setting
+# that isn't a size counts as unset here; check_settings refuses it.
+mem_settings() {
+  MEM_KEEP_B="" MEM_DEFAULT_B=0
+  if [ -n "$NQ_MEM_KEEP" ]; then MEM_KEEP_B=$(bytes "$NQ_MEM_KEEP") || MEM_KEEP_B=""; fi
+  if [ -n "$NQ_MEM_DEFAULT" ]; then MEM_DEFAULT_B=$(bytes "$NQ_MEM_DEFAULT") || MEM_DEFAULT_B=0; fi
+}
+mem_settings
+mem_on() { [ -n "$MEM_KEEP_B" ]; }
+
 # nap <seconds>: sleep in a way a signal to the runner interrupts at once
 SLEEP_PID=""
 nap() { sleep "$1" 9>&- & SLEEP_PID=$!; wait "$SLEEP_PID" || true; SLEEP_PID=""; }
@@ -332,17 +399,21 @@ read_hold() {
 hold_on() { read_hold && [ "$HOLD_UNTIL" -gt "$(date +%s)" ]; }
 hold_desc() { echo "no job starts before $(when "$HOLD_UNTIL") (owner: ${HOLD_OWNER:-?}; reason: ${HOLD_REASON:-?})"; }
 
-# The idle check. run_check runs the owner's command once: in $HOME, with no stdin, for at most NQ_IDLE_TIMEOUT_S,
-# with IDLE_QUEUE_DIR, and while a job runs IDLE_QUEUE_JOB, IDLE_QUEUE_JOB_PGID, IDLE_QUEUE_JOB_UNIT (its scope,
-# if it has one), IDLE_QUEUE_JOB_CGROUP (the cgroup that holds only that job, empty when there is none) and
-# IDLE_QUEUE_RUNNING_MARK (the job's mark: its processes have IDLE_QUEUE_JOB_MARK=<that> in their environment), so
-# the check can leave out the job's own load and nothing else. Each also goes by its old name, NIGHT_QUEUE_<...>. The
-# mark has another name here, or the check's own processes would count as the job's. It sets CHECK_RC (0: idle) and CHECK_REASON (the first line it printed). A
-# timeout, a crash or a command that can't run counts as busy.
+# The idle check. run_check [<command>] runs the owner's command (the idle check, or the quick check) once: in $HOME,
+# with no stdin, for at most NQ_IDLE_TIMEOUT_S, with IDLE_QUEUE_DIR, and while a job runs IDLE_QUEUE_JOB,
+# IDLE_QUEUE_JOB_PGID, IDLE_QUEUE_JOB_UNIT (its scope, if it has one), IDLE_QUEUE_JOB_CGROUP (the cgroup that holds only
+# that job, empty when there is none) and IDLE_QUEUE_RUNNING_MARK (the job's mark: its processes have
+# IDLE_QUEUE_JOB_MARK=<that> in their environment), so the check can leave out the job's own load and nothing else.
+# IDLE_QUEUE_MEM_KEEP is the floor in bytes when the runner sees to memory itself (NQ_MEM_KEEP; then the check leaves
+# memory alone), and IDLE_QUEUE_PAUSED_S how long the running job has been paused, this time (0 when it isn't). Each
+# also goes by its old name, NIGHT_QUEUE_<...>. The mark has another name here, or the check's own processes would count
+# as the job's. It sets CHECK_RC (0: idle; 3: stop, someone needs what the job holds; anything else: busy) and
+# CHECK_REASON (the first line it printed). A timeout, a crash or a command that can't run counts as busy.
 CHECK_PID="" CHECK_RC=1 CHECK_REASON=""
 run_check() {
-  local out rc=0 line cg=${CUR_CG:-} mark=""
+  local out rc=0 line cg=${CUR_CG:-} mark="" cmd=${1:-$NQ_IDLE_CHECK} paused=0
   if [ -n "${CUR_JOB:-}" ]; then mark=$T_MARK; fi       # as vetted by the last aim_current
+  if [ -n "${CUR_JOB:-}" ] && [ -n "${PAUSED_AT:-}" ]; then paused=$(( $(date +%s) - PAUSED_AT )); fi
   # a job without a scope runs in the runner's own cgroup: that is the job's only where the runner is the service, and
   # not where it was started by hand, next to whatever else runs there
   if [ -n "${CUR_JOB:-}" ] && [ -z "${CUR_UNIT:-}" ]; then
@@ -351,8 +422,8 @@ run_check() {
   fi
   out=$(mktemp "${Q}/.idle-check.XXXXXX" 2>/dev/null || mktemp)
   ( cd "$HOME" && both "DIR=$Q" "JOB=${CUR_JOB:-}" "JOB_PGID=${CUR_PID:-}" "JOB_UNIT=${CUR_UNIT:-}" \
-      "JOB_CGROUP=$cg" "RUNNING_MARK=$mark" \
-      && exec timeout --kill-after=2 "$NQ_IDLE_TIMEOUT_S" bash -c "$NQ_IDLE_CHECK" ) \
+      "JOB_CGROUP=$cg" "RUNNING_MARK=$mark" "MEM_KEEP=$MEM_KEEP_B" "PAUSED_S=$(( paused < 0 ? 0 : paused ))" \
+      && exec timeout --kill-after=2 "$NQ_IDLE_TIMEOUT_S" bash -c "$cmd" ) \
     > "$out" 2>&1 < /dev/null 7>&- 8>&- 9>&- &
   CHECK_PID=$!
   wait "$CHECK_PID" || rc=$?   # a signal to the runner interrupts this wait at once
@@ -371,11 +442,12 @@ run_check() {
 }
 
 # The idle state, $Q/idle: lines "checked <Unix time>", "result idle|busy", "since <when this result began>",
-# "busy_at <the last busy result, 0 for none>", "logged <when a change was last logged>", "unlogged <changes since
-# then not logged>", "reason <text>". Written after every check; read, never sourced. read_idle sets ID_CHECKED,
-# ID_RESULT, ID_SINCE, ID_BUSY_AT, ID_LOGGED, ID_UNLOGGED and ID_REASON; it fails when there is no valid record.
+# "busy_at <the last busy result, 0 for none>", "busy_why <its reason>", "logged <when a change was last logged>",
+# "unlogged <changes since then not logged>", "reason <text>". Written after every check; read, never sourced.
+# read_idle sets ID_CHECKED, ID_RESULT, ID_SINCE, ID_BUSY_AT, ID_BUSY_WHY, ID_LOGGED, ID_UNLOGGED and ID_REASON; it
+# fails when there is no valid record.
 read_idle() {
-  ID_CHECKED="" ID_RESULT="" ID_SINCE="" ID_BUSY_AT=0 ID_LOGGED=0 ID_UNLOGGED=0 ID_REASON=""
+  ID_CHECKED="" ID_RESULT="" ID_SINCE="" ID_BUSY_AT=0 ID_BUSY_WHY="" ID_LOGGED=0 ID_UNLOGGED=0 ID_REASON=""
   regular "$Q/idle" || return 1
   local k v
   {
@@ -385,6 +457,7 @@ read_idle() {
         result) ID_RESULT=$v ;;
         since) ID_SINCE=$v ;;
         busy_at) [[ $v =~ ^[1-9][0-9]{0,10}$ ]] && ID_BUSY_AT=$v ;;
+        busy_why) ID_BUSY_WHY=$(oneline "$v") ;;
         logged) [[ $v =~ ^[1-9][0-9]{0,10}$ ]] && ID_LOGGED=$v ;;
         unlogged) [[ $v =~ ^[1-9][0-9]{0,6}$ ]] && ID_UNLOGGED=$v ;;
         reason) ID_REASON=$(oneline "$v") ;;
@@ -394,38 +467,44 @@ read_idle() {
   [[ $ID_CHECKED =~ ^[1-9][0-9]{0,10}$ ]] && [[ $ID_RESULT =~ ^(idle|busy)$ ]] || { ID_CHECKED=""; return 1; }
   [[ $ID_SINCE =~ ^[1-9][0-9]{0,10}$ ]] || ID_SINCE=$ID_CHECKED
 }
-# idle_check: run the check, record it, and log when its result changes (at most once per NQ_IDLE_LOG_S, so a
-# check that flaps doesn't flood runner.log; the next logged line counts the changes left out). Succeeds when the
-# machine is idle. Sets IDLE_SINCE (when the current run of this result began; a gap in checking starts a new one)
-# and IDLE_BUSY_AT. With the pid of a running job: if the job ended while the check ran, the check saw half of it
-# (its load without its processes, say), so the result is dropped and it succeeds. The runner runs the check again
-# before it starts anything.
+# idle_check [<pid of a running job>] [quick]: run the check, record it, and log when its result changes (at most once
+# per NQ_IDLE_LOG_S, so a check that flaps doesn't flood runner.log; the next logged line counts the changes left out,
+# and names the last busy reason among them). Succeeds when the machine is idle. Sets IDLE_SINCE (when the current run
+# of this result began; a gap in checking starts a new one) and IDLE_BUSY_AT. With the pid of a running job: if the job
+# ended while the check ran, the check saw half of it (its load without its processes, say), so the result is dropped
+# and it succeeds. The runner runs the check again before it starts anything. With `quick`, it runs the quick check
+# instead: only its busy results are recorded, since only the full check can tell that the machine is idle.
 IDLE_SINCE=0 IDLE_BUSY_AT=0
 idle_check() {
-  local now result since busy_at tmp logged unlogged more gap=$(( 2 * NQ_IDLE_POLL_S + NQ_IDLE_TIMEOUT_S + 5 ))
-  run_check
+  local now result since busy_at busy_why tmp logged unlogged more gap=$(( 2 * NQ_IDLE_POLL_S + NQ_IDLE_TIMEOUT_S + 5 ))
+  local what="idle check"
+  if [ "${2:-}" = quick ]; then what="quick check"; run_check "$NQ_IDLE_QUICK_CHECK"; else run_check; fi
   if [ -n "${1:-}" ] && job_over "$1"; then return 0; fi
+  if [ "${2:-}" = quick ] && [ "$CHECK_RC" = 0 ]; then return 0; fi
   now=$(date +%s)
   result=busy
   if [ "$CHECK_RC" = 0 ]; then result=idle; fi
   since=$now
   read_idle || true
-  logged=$ID_LOGGED unlogged=$ID_UNLOGGED
+  logged=$ID_LOGGED unlogged=$ID_UNLOGGED busy_at=$ID_BUSY_AT busy_why=$ID_BUSY_WHY
   if [ -n "$ID_CHECKED" ] && [ "$ID_RESULT" = "$result" ] && [ $(( now - ID_CHECKED )) -le "$gap" ]; then
     since=$ID_SINCE
   elif [ $(( now - logged )) -ge "$NQ_IDLE_LOG_S" ]; then
     more=""
-    if [ "$unlogged" -gt 0 ]; then more="; $unlogged change(s) since $(when "$logged") not logged"; fi
-    log "idle check: $result${CHECK_REASON:+ ($CHECK_REASON)}$more"
+    if [ "$unlogged" -gt 0 ]; then
+      more="; $unlogged change(s) since $(when "$logged") not logged"
+      if [ "$busy_at" -gt "$logged" ]; then more="$more, the last busy one at $(when "$busy_at"): ${busy_why:-?}"; fi
+    fi
+    log "$what: $result${CHECK_REASON:+ ($CHECK_REASON)}$more"
     logged=$now unlogged=0
   else
     unlogged=$(( unlogged + 1 ))
   fi
-  busy_at=$ID_BUSY_AT
-  if [ "$result" = busy ]; then busy_at=$now; fi
+  if [ "$result" = busy ]; then busy_at=$now busy_why=$CHECK_REASON; fi
   if tmp=$(mktemp "$Q/.idle.XXXXXX" 2>/dev/null); then
-    printf 'checked %s\nresult %s\nsince %s\nbusy_at %s\nlogged %s\nunlogged %s\nreason %s\n' "$now" "$result" \
-      "$since" "$busy_at" "$logged" "$unlogged" "$CHECK_REASON" > "$tmp" && mv -f -- "$tmp" "$Q/idle" || rm -f -- "$tmp"
+    printf 'checked %s\nresult %s\nsince %s\nbusy_at %s\nbusy_why %s\nlogged %s\nunlogged %s\nreason %s\n' "$now" \
+      "$result" "$since" "$busy_at" "$busy_why" "$logged" "$unlogged" "$CHECK_REASON" > "$tmp" \
+      && mv -f -- "$tmp" "$Q/idle" || rm -f -- "$tmp"
   fi
   IDLE_SINCE=$since IDLE_BUSY_AT=$busy_at
   [ "$result" = idle ]
@@ -676,7 +755,8 @@ job_left() {
 unsure() { [ -n "$T_MARK" ] && [ "$T_SURE" != all ]; }
 # stop_left [<pid to spare>]: some process of it that may be signalled is still running
 stop_left() { if unsure; then job_left "${1:-}" in_target; else job_left "${1:-}"; fi; }
-# signal_job <signal> [<pid to spare>]: signal each process of the job aimed at (other than that one)
+# signal_job <signal> [<pid to spare>] [<test>]: signal each process of the job aimed at (other than that one) that
+# passes the test
 signal_job() {
   local p
   vet_mark
@@ -686,17 +766,24 @@ signal_job() {
     SILENT_LOGGED=$T_MARK
   fi
   for p in $(job_procs); do
-    if [ "$p" != "${2:-}" ] && in_target "$p"; then kill -"$1" "$p" 2>/dev/null || true; fi
+    if [ "$p" != "${2:-}" ] && "${3:-true}" "$p" && in_target "$p"; then kill -"$1" "$p" 2>/dev/null || true; fi
   done
 }
+# stopped <pid>: that process is stopped (SIGSTOP: a paused job's); halted <pid>: stopped, or traced, or ended;
+# on_its_way <pid>: none of these, so a pause has yet to stop it
+stopped() { [ "$(proc_field "$1" 1)" = T ]; }
+halted() { [[ $(proc_field "$1" 1 || echo Z) == [TtZX] ]]; }
+on_its_way() { ! halted "$1"; }
 # stop_job <grace s> [<pid to spare>]: TERM every process of the job aimed at, then KILL what is left after the grace
-# (and for up to 5 s more, what still appears). Fails, having signalled nothing, when the target can't be verified. A
+# (and for up to 5 s more, what still appears). A process that is stopped (the job was paused) gets CONT right after its
+# TERM, so that it gets to its TERM handler. Fails, having signalled nothing, when the target can't be verified. A
 # preemption spares the job's timeout process, which then passes on the job's own exit status. What may not be signalled
 # yet (see vet_mark) is not waited for: whoever drops the job's record calls set_aside.
 stop_job() {
   local end
   mono; end=$(( MONO + $1 * 100 ))
   signal_job TERM "${2:-}" || return 1
+  if job_left "${2:-}" stopped; then signal_job CONT "${2:-}" stopped || return 1; fi
   while stop_left "${2:-}"; do
     mono
     if [ "$MONO" -ge "$end" ]; then break; fi
@@ -794,7 +881,7 @@ mark_lost() {
   local lost
   lost="$Q/done/$1.$(stamp).lost.sh"
   if mv -- "$Q/running/$1.sh" "$lost" 2>/dev/null; then touch -- "$lost"; fi
-  rm -f -- "$Q/running/$1.pid" "$Q/running/$1.cg" "$Q/running/$1.cancel" 2>/dev/null || true
+  rm -f -- "$Q/running/$1.pid" "$Q/running/$1.cg" "$Q/running/$1.cancel" "$Q/running/$1.paused" 2>/dev/null || true
   log "end $(oneline "$1") rc lost (its runner died while it ran)"
 }
 recover_if_idle() {
@@ -811,22 +898,89 @@ main_proc() { [ "$(proc_field "$1" 2)" = "$CUR_PID" ]; }
 # job_over <pid>: the job aimed at has ended: its timeout process has, or nothing else of it is left
 job_over() { ! job_alive "$1" || { target_ok && ! job_left "$1"; }; }
 
-# watch_job <pid> <deadline>: wait for the job to end, running the idle check every NQ_IDLE_POLL_S meanwhile, in the
-# runner itself (there is no second process that could die and leave the job unwatched). When the check says busy
-# while the job still runs, stop it (PREEMPTED, PREEMPT_REASON): TERM, then KILL after preempt_grace. A job
-# already past its deadline is being stopped by it: it is not preempted (it ends once, at its deadline: LATE), only
-# its KILL comes sooner. Sets JOB_RC.
+# Pausing. A job added to be paused (`# pause: yes`) is not stopped when the machine is merely busy: its processes get
+# SIGSTOP, and SIGCONT once the idle check has passed for NQ_RESUME_AFTER_S without a break. It loses no work. Its
+# processes are the ones a stop would signal (see signal_job), except its timeout process (CUR_PID), which must go on
+# timing the job. While it is paused, the runner stops again, every NQ_QUICK_POLL_S, any process of it that runs (one
+# that started in between, or that something else continued). PAUSED_AT is when this pause began (empty: not paused),
+# PAUSE_REASON why, PAUSED_TOTAL the seconds of the pauses that are over, and CLEAR_SINCE when the idle check began to
+# pass without a break. running/<job>.paused says "<since> <reason>" for status.
+PAUSED_AT="" PAUSE_REASON="" PAUSED_TOTAL=0 CLEAR_SINCE="" PAUSABLE="" PEAK_MEM="" FLOOR_WHY="" FLOOR_UNREAD=""
+pause_job() {
+  local now
+  signal_job STOP "$CUR_PID" || return 0                # (refused, and logged: it runs on)
+  now=$(date +%s)
+  PAUSED_AT=$now PAUSE_REASON=$(oneline "$1") CLEAR_SINCE=""
+  { rm -f -- "$Q/running/$CUR_JOB.paused"; echo "$now $PAUSE_REASON" > "$Q/running/$CUR_JOB.paused"; } 2>/dev/null || true
+  log "paused $(oneline "$CUR_JOB"): $PAUSE_REASON"
+}
+# keep_paused: stop what of the paused job runs now
+keep_paused() { if job_left "$CUR_PID" on_its_way; then signal_job STOP "$CUR_PID" on_its_way || true; fi; }
+# resume_job [<why>]: continue the paused job
+resume_job() {
+  local now
+  signal_job CONT "$CUR_PID" || return 0                # (refused: it stays paused, and is looked at again)
+  now=$(date +%s)
+  log "resumed $(oneline "$CUR_JOB") after $(span $(( now - PAUSED_AT ))) paused${1:+; $1}"
+  end_pause
+}
+# end_pause: the pause is over (resumed, or the stop that ends the job continued it): count it
+end_pause() {
+  [ -n "$PAUSED_AT" ] || return 0
+  local d=$(( $(date +%s) - PAUSED_AT ))
+  PAUSED_TOTAL=$(( PAUSED_TOTAL + (d > 0 ? d : 0) )) PAUSED_AT="" PAUSE_REASON="" CLEAR_SINCE=""
+  rm -f -- "$Q/running/$CUR_JOB.paused" 2>/dev/null || true
+}
+# read_peak: PEAK_MEM, the most memory the job's scope has used (its memory.peak), as last seen; the scope may be gone
+# by the time the job has ended
+read_peak() {
+  local v=""
+  [ -n "$CUR_CG" ] || return 0
+  { read -r v < "/sys/fs/cgroup$CUR_CG/memory.peak"; } 2>/dev/null || return 0
+  if [[ $v =~ ^[0-9]{1,18}$ ]]; then PEAK_MEM=$v; fi
+}
+# below_floor: MemAvailable is under NQ_MEM_KEEP; FLOOR_WHY says so. When it can't be read, that is logged once, and
+# nothing is stopped for it.
+below_floor() {
+  local a
+  if ! a=$(meminfo MemAvailable); then
+    if [ -z "$FLOOR_UNREAD" ]; then log "cannot read MemAvailable in $NQ_MEMINFO, so the memory floor is not looked at"; fi
+    FLOOR_UNREAD=1
+    return 1
+  fi
+  FLOOR_UNREAD=""
+  [ "$a" -lt "$MEM_KEEP_B" ] || return 1
+  FLOOR_WHY="memory: $(size_h "$a") available, under the $(size_h "$MEM_KEEP_B") floor"
+}
+# quick_looks: something to look at every NQ_QUICK_POLL_S while the job runs: the quick check, the memory floor, or a
+# paused job's processes
+quick_looks() { { idle_on && [ -n "$NQ_IDLE_QUICK_CHECK" ]; } || mem_on || [ -n "$PAUSED_AT" ]; }
+
+# watch_job <pid> <deadline>: wait for the job to end, and look at the machine meanwhile, in the runner itself (there is
+# no second process that could die and leave the job unwatched): the idle check every NQ_IDLE_POLL_S; and every
+# NQ_QUICK_POLL_S the quick check and the memory floor, when they are set, and a paused job's processes.
+# - The machine is busy (a check exits non-zero, but not 3): a pausable job is paused, and goes on once the idle check has
+#   passed for NQ_RESUME_AFTER_S without a break (a busy result from either check starts that over). Any other job is
+#   stopped, as below.
+# - Someone needs what the job holds (a check exits 3), or MemAvailable is under the floor: stop it (PREEMPTED,
+#   PREEMPT_REASON): TERM, then KILL after preempt_grace. It is put back in the queue.
+# A job already past its deadline is being stopped by it: it is neither paused nor preempted (it ends once, at its
+# deadline: LATE), only its KILL comes sooner; and a paused one goes on, so it gets to its TERM handler. So does one
+# that is being cancelled. Sets JOB_RC.
 TICK_PID=""
 WAIT_P=0   # bash 5.1+: wait -n -p says which child ended
 if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then WAIT_P=1; fi
 watch_job() {
-  local pid=$1 dl=$2 s who said=""
+  local pid=$1 dl=$2 s who said="" now tick verdict why full_ok full_at
   JOB_RC=""
+  mono; full_at=$MONO
   while [ -z "$JOB_RC" ]; do
-    sleep "$NQ_IDLE_POLL_S" 9>&- & TICK_PID=$!
+    tick=$NQ_IDLE_POLL_S
+    if quick_looks && { [ "$NQ_QUICK_POLL_S" -lt "$tick" ] || ! idle_on; }; then tick=$NQ_QUICK_POLL_S; fi
+    sleep "$tick" 9>&- & TICK_PID=$!
     s=0 who=""
     # wake when the job ends or the tick does, whichever is first (the job and the tick are the runner's only
-    # children here)
+    # children here; a paused job's timeout process is not stopped, so it is not taken for one that ended)
     if [ "$WAIT_P" = 1 ]; then wait -n -p who || s=$?; else wait -n || s=$?; fi
     if [ "$who" = "$pid" ] || { [ -z "$who" ] && job_alive "$TICK_PID"; }; then
       kill_child "$TICK_PID"
@@ -843,18 +997,55 @@ watch_job() {
       break
     fi
     aim_current                           # also gives the check the job's cgroup, if that came late
-    if [ -n "$LATE" ] || idle_check "$pid"; then continue; fi
+    read_peak
+    now=$(date +%s)
+    if [ -n "$PAUSED_AT" ]; then
+      if [ "$now" -ge $(( dl - 1 )) ]; then resume_job "its deadline has come"
+      elif [ -e "$Q/running/$CUR_JOB.cancel" ]; then resume_job "it is being cancelled"
+      else keep_paused; fi
+    fi
+    if [ -n "$LATE" ]; then continue; fi
+    verdict="" why="" full_ok=""
+    if mem_on && below_floor; then
+      verdict=stop why=$FLOOR_WHY
+    elif idle_on; then
+      if [ -n "$NQ_IDLE_QUICK_CHECK" ] && ! idle_check "$pid" quick; then
+        verdict=busy why=$CHECK_REASON
+        if [ "$CHECK_RC" = 3 ]; then verdict=stop; fi
+      fi
+      mono
+      if [ "$verdict" != stop ] && [ $(( MONO - full_at )) -ge $(( NQ_IDLE_POLL_S * 100 - 20 )) ]; then
+        if idle_check "$pid"; then full_ok=1
+        elif [ "$CHECK_RC" = 3 ]; then verdict=stop why=$CHECK_REASON
+        elif [ -z "$verdict" ]; then verdict=busy why=$CHECK_REASON; fi
+        mono; full_at=$MONO
+      fi
+    fi
+    now=$(date +%s)
+    if [ -z "$verdict" ]; then
+      if [ -n "$PAUSED_AT" ]; then
+        if [ -n "$full_ok" ] && [ -z "$CLEAR_SINCE" ]; then CLEAR_SINCE=$now; fi
+        if [ -n "$CLEAR_SINCE" ] && [ $(( now - CLEAR_SINCE )) -ge "$NQ_RESUME_AFTER_S" ]; then resume_job; fi
+      fi
+      continue
+    fi
+    CLEAR_SINCE=""
     # It can't be stopped safely: let it run (its own deadline still holds) and look again at the next tick.
     if ! target_ok; then refuse; continue; fi
-    if [ "$(date +%s)" -ge $(( dl - 1 )) ]; then
+    if [ "$verdict" = busy ] && [ -n "$PAUSABLE" ] && [ "$now" -lt $(( dl - 1 )) ] && [ ! -e "$Q/running/$CUR_JOB.cancel" ]; then
+      if [ -z "$PAUSED_AT" ]; then pause_job "$why"; fi
+      continue
+    fi
+    if [ "$now" -ge $(( dl - 1 )) ]; then
       if [ -z "$said" ]; then
         log "$(oneline "$CUR_JOB") is already stopping at its deadline; the machine is busy, so it gets at most $(preempt_grace)s more before KILL"
       fi
       LATE=1 said=1
     else
-      PREEMPTED=1 PREEMPT_REASON=$CHECK_REASON
+      PREEMPTED=1 PREEMPT_REASON=$why
     fi
     if ! stop_job "$(preempt_grace)" "$pid"; then LATE="" PREEMPTED=""; continue; fi
+    end_pause                             # (the stop continued what was paused)
     # Its main process moved out of the scope and may not be signalled yet (see vet_mark), so the timeout process goes on
     # waiting for it: look again at the next tick. (Once it is dead, timeout is about to exit, which the wait below is for.)
     if unsure && job_left "$pid" main_proc; then LATE="" PREEMPTED=""; continue; fi
@@ -873,21 +1064,28 @@ preempt_grace() {
 job_unit() { echo "idle-queue-job-$QTAG-${1:0:120}-${2//[^0-9]/}.scope"; }
 
 # run_job <name> <seconds left> <log file> <end> <mode> <stamp>: run one job under the deadline (watched by the idle
-# check, when one is set), then stop whatever it left behind (see "What belongs to a job"), so the next job runs
-# alone. Sets JOB_RC, NOT_STARTED, and PREEMPTED and PREEMPT_REASON. Fails without
-# starting the job when it can't record it. The caller runs it in a condition, so no failing command in it ends the
-# runner while the job lives.
+# check and the memory floor, when they are set), then stop whatever it left behind (see "What belongs to a job"), so
+# the next job runs alone. Its scope's MemoryMax is its --mem, or else NQ_MEMORY_MAX, and its oom_score_adj
+# NQ_OOM_SCORE_ADJ. Sets JOB_RC, NOT_STARTED, PREEMPTED and PREEMPT_REASON, JOB_PAUSED (the seconds it was paused) and
+# JOB_PEAK (the most memory it used, if that is known). Fails without starting the job when it can't record it. The
+# caller runs it in a condition, so no failing command in it ends the runner while the job lives.
 CUR_PID="" CUR_START="" CUR_JOB="" CUR_UNIT="" CUR_CG="" CUR_MARK="" PREEMPTED="" PREEMPT_REASON="" LATE="" NOT_STARTED=""
+JOB_PAUSED=0 JOB_PEAK=""
 run_job() {
   local b=$1 left=$2 logf=$3 end=$4 mode=$5 f="$Q/running/$1.sh" rec="$Q/running/$1.pid" pid grace unit="" mark till
+  local memmax=$NQ_MEMORY_MAX m
   local -a cmd
-  JOB_RC=1 PREEMPTED="" PREEMPT_REASON="" LATE="" NOT_STARTED=""
+  JOB_RC=1 PREEMPTED="" PREEMPT_REASON="" LATE="" NOT_STARTED="" JOB_PAUSED=0 JOB_PEAK=""
+  PAUSED_AT="" PAUSE_REASON="" PAUSED_TOTAL=0 CLEAR_SINCE="" PAUSABLE="" PEAK_MEM="" FLOOR_UNREAD=""
+  if pausable "$f"; then PAUSABLE=1; fi
+  m=$(job_mem "$f")
+  if [ -n "$m" ]; then memmax=$m; fi
   if [ "$(head -c 2 -- "$f")" = '#!' ]; then chmod u+x -- "$f"; cmd=("$f"); else cmd=(bash "$f"); fi
   cmd=(timeout --signal=TERM --kill-after="$NQ_KILL_AFTER_S" "$left" "${cmd[@]}")
-  rm -f -- "$rec" "$Q/running/$b.cg" 2>/dev/null || true      # made anew, so never written through a link
+  rm -f -- "$rec" "$Q/running/$b.cg" "$Q/running/$b.paused" 2>/dev/null || true   # made anew, so never written through a link
   if [ "$SCOPES" = 1 ]; then
     unit=$(job_unit "$b" "$6")
-    cmd=(systemd-run --user --scope --quiet --collect "${SD_ARGS[@]}" --unit="$unit" ${NQ_MEMORY_MAX:+-p "MemoryMax=$NQ_MEMORY_MAX"} \
+    cmd=(systemd-run --user --scope --quiet --collect "${SD_ARGS[@]}" --unit="$unit" ${memmax:+-p "MemoryMax=$memmax"} \
       -- bash -c "$IN_SCOPE" idle-queue-job "$unit" "$Q/running/$b.cg" "${cmd[@]}")
   fi
   # the record comes first: a job that isn't on record could not be found again if this runner were killed
@@ -895,7 +1093,9 @@ run_job() {
   { echo "0 0 $(boot_id) ${unit:--} ${mark:--}" > "$rec"; } 2>/dev/null || return 1
   CUR_JOB=$b CUR_UNIT=$unit CUR_CG="" CUR_START="" CUR_MARK=$mark
   CLEAR_MARK=$mark; CLEAR_AT=$(tick) || CLEAR_AT=0         # nothing has this mark yet
+  # (raising one's oom_score_adj needs no privilege; a value below the runner's does, and is then left as it is)
   ( cd "$HOME" && { [ -z "$mark" ] || both "JOB_MARK=$mark"; } \
+      && { { [ -z "$NQ_OOM_SCORE_ADJ" ] || echo "$NQ_OOM_SCORE_ADJ" > /proc/self/oom_score_adj; } 2>/dev/null || true; } \
       && both "JOB=$b" "MODE=$mode" && IDLE_QUEUE_DEADLINE=$end NIGHT_END=$end exec "${cmd[@]}" ) \
     > "$logf" 2>&1 < /dev/null 9>&- &
   CUR_PID=$!
@@ -911,7 +1111,7 @@ run_job() {
       mono
     done
   fi
-  if idle_on; then
+  if idle_on || mem_on; then
     watch_job "$pid" "$end"
     # a preempted job that still exits 0 says it is done (it finished as the stop came): it is not put back
     if [ -n "$PREEMPTED" ] && [ "$JOB_RC" = 0 ]; then
@@ -922,7 +1122,9 @@ run_job() {
     JOB_RC=0
     wait "$pid" || JOB_RC=$?
   fi
+  end_pause                               # (it ended while paused: killed, say)
   aim_current
+  read_peak
   if [ -n "$unit" ] && [ -z "$CUR_CG" ]; then
     NOT_STARTED=1                         # systemd-run failed, or the job was not in its scope: its log says which
     PREEMPTED=""
@@ -935,8 +1137,9 @@ run_job() {
     if stop_job "$grace" && ! { unsure && job_left; }; then log "stopped what $(oneline "$b") left running in the background"; fi
     set_aside
   fi
-  rm -f -- "$rec" "$Q/running/$b.cg" 2>/dev/null || true
-  CUR_PID="" CUR_START="" CUR_JOB="" CUR_UNIT="" CUR_CG="" CUR_MARK=""
+  rm -f -- "$rec" "$Q/running/$b.cg" "$Q/running/$b.paused" 2>/dev/null || true
+  JOB_PAUSED=$PAUSED_TOTAL JOB_PEAK=$PEAK_MEM
+  CUR_PID="" CUR_START="" CUR_JOB="" CUR_UNIT="" CUR_CG="" CUR_MARK="" PAUSED_TOTAL=0 PAUSABLE=""
 }
 # A runner stopped by a signal (Ctrl-C on a hand-started one, a service stop), or ending in any other way while its
 # job runs, stops the job too: in its own scope the job would outlive the runner. Further signals are ignored while it
@@ -970,6 +1173,13 @@ on_runner_signal() {
 }
 on_runner_exit() { if [ -n "$CUR_JOB" ]; then stop_current "runner ended unexpectedly"; fi; }
 
+# run_note: " (paused 1h20m; peak memory 3.2 GiB)" for the job just run, as far as there is something to say
+run_note() {
+  local n=""
+  if [ "${JOB_PAUSED:-0}" -gt 0 ]; then n="paused $(span "$JOB_PAUSED")"; fi
+  if [ -n "${JOB_PEAK:-}" ]; then n="${n:+$n; }peak memory $(size_h "$JOB_PEAK")"; fi
+  if [ -n "$n" ]; then echo " ($n)"; fi
+}
 # requeue <job> <log stamp> <seconds it ran>: put a preempted job back in the queue under its own name, so it keeps
 # its place, and log why. If the name is taken meanwhile, record the run as ended instead.
 requeue() {
@@ -978,7 +1188,7 @@ requeue() {
   # a hard link fails if the name exists, and the job is in queue/ or running/ at every moment, so a waiter keeps on
   if ln -T -- "$Q/running/$b.sh" "$Q/queue/$b.sh" 2>/dev/null; then
     rm -f -- "$Q/running/$b.sh"
-    log "preempted $(oneline "$b") after $(dur "$ran"); back in the queue; busy: ${why:-?}"
+    log "preempted $(oneline "$b") after $(dur "$ran")$(run_note); back in the queue; busy: ${why:-?}"
   else
     if mv -- "$Q/running/$b.sh" "$Q/done/$b.$s.rc$JOB_RC-preempted.sh" 2>/dev/null; then
       touch -- "$Q/done/$b.$s.rc$JOB_RC-preempted.sh"
@@ -989,9 +1199,11 @@ requeue() {
 
 # The runner. Inside the window it runs jobs until the window ends, as it always has. With an idle check set it also
 # runs them outside the window, but only once the check has passed for NQ_IDLE_SETTLE_S, and a job started there gets
-# its own deadline (start + its max runtime); the check runs while any job runs, and a busy result stops the job and
-# puts it back in the queue. Such a runner stays up: it crosses windows, restarts itself between jobs when its command
-# or settings change, and the timer starts it again a minute after it exits.
+# its own deadline (start + its max runtime); the check runs while any job runs, and a busy result pauses the job, or
+# stops it and puts it back in the queue (see watch_job). Such a runner stays up: it crosses windows, restarts itself
+# between jobs when its command or settings change, and the timer starts it again a minute after it exits. With
+# NQ_MEM_KEEP set, a job starts only when its memory and the floor are available: the first job in run order that fits
+# (see fit_job).
 cmd_run() {
   [ $# -eq 0 ] || die "run takes no arguments"
   ensure_dirs
@@ -1016,8 +1228,8 @@ cmd_run() {
     log "runner up (idle-queue $VERSION) outside the window ($NQ_START-$NQ_STOP); a job starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") (idle check: $NQ_IDLE_CHECK)"
   fi
   local quiet=0 left s owner purpose gpu b j pick mark now held="" bad_hold="" mode="" prev_mode="" dl n_night n_skip
-  local waiting="" waiting_logged=0 started left_over
-  local -a jobs
+  local waiting="" waiting_logged=0 started left_over mem_logged=0 ran memnote
+  local -a jobs cands
   # files not to be tried: odd ones (names that can't run, logged once), and ones that could not be moved, until a time
   local -A odd=() skip_until=() skip_id=() skip_s=()
   while :; do
@@ -1083,7 +1295,7 @@ cmd_run() {
       held="" quiet=0
     fi
     if [ -n "$left_over" ]; then nap "$NQ_IDLE_POLL_S"; continue; fi
-    pick="" n_night=0 n_skip=0
+    pick="" n_night=0 n_skip=0 cands=()
     for j in "${jobs[@]}"; do
       # a file put there by hand under a name `add` refuses: such a name can't be its scope's, and its stop would be refused
       if ! name_ok "${j%.sh}"; then
@@ -1102,9 +1314,9 @@ cmd_run() {
       fi
       # outside the window, a job added with --night-only waits; the others keep their order
       if [ "$mode" = idle ] && night_only "$Q/queue/$j"; then n_night=$(( n_night + 1 )); continue; fi
-      pick=$j
-      break
+      cands+=("$j")
     done
+    pick=${cands[0]:-}
     if [ -z "$pick" ]; then
       if [ "$quiet" = 0 ]; then
         s="queue empty"
@@ -1139,6 +1351,18 @@ cmd_run() {
       # the check may have taken a while: start nothing with too little of the window left
       if [ "$mode" = window ] && [ $(( end - now )) -le "$NQ_MIN_LEFT_S" ]; then continue; fi
     fi
+    # Memory is looked at last, so a job waiting for it never holds up the settle, and starts as soon as it fits.
+    memnote=""
+    if mem_on; then
+      if ! fit_job "${cands[@]}"; then
+        now=$(date +%s)
+        if [ $(( now - mem_logged )) -ge "$NQ_IDLE_LOG_S" ]; then log "waiting for memory: $MEM_WAIT"; mem_logged=$now; fi
+        if idle_on; then nap "$NQ_IDLE_POLL_S"; else nap "$NQ_POLL_S"; fi
+        continue
+      fi
+      mem_logged=0 pick=$FIT b=${FIT%.sh} memnote="; memory available $(size_h "$FIT_AVAIL")"
+      now=$(date +%s)
+    fi
     if [ "$mode" = window ]; then dl=$end; else dl=$(( now + $(max_runtime "$Q/queue/$pick") )); fi
     left=$(( dl - now ))
     ensure_dirs
@@ -1159,7 +1383,7 @@ cmd_run() {
     if command -v nvidia-smi >/dev/null 2>&1; then
       gpu="; GPU memory used, total: $(timeout 10 nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
     fi
-    log "start $(oneline "$b") (owner: ${owner:-?}; purpose: ${purpose:-?}; ${left}s left${NQ_IDLE_CHECK:+; $mode mode}$gpu)"
+    log "start $(oneline "$b") (owner: ${owner:-?}; purpose: ${purpose:-?}; ${left}s left${NQ_IDLE_CHECK:+; $mode mode}$memnote$gpu)"
     check_scopes
     s=$(stamp)
     started=$(date +%s)
@@ -1179,6 +1403,14 @@ cmd_run() {
       requeue "$b" "$s" $(( $(date +%s) - started ))
       continue
     elif [ -n "$LATE" ] && [ "$JOB_RC" != 0 ] || { [ "$JOB_RC" = 124 ] || [ "$JOB_RC" = 137 ]; } && [ "$(date +%s)" -ge $(( dl - 1 )) ]; then
+      # Its deadline didn't move while it was paused: when the machine took more than a quarter of its time, it was the
+      # machine's time that ran out, not the job's, and it goes back in the queue.
+      ran=$(( $(date +%s) - started ))
+      if [ $(( JOB_PAUSED * 4 )) -gt "$ran" ]; then
+        PREEMPT_REASON="paused $(span "$JOB_PAUSED") of $(span "$ran"), so the deadline doesn't count against it"
+        requeue "$b" "$s" "$ran"
+        continue
+      fi
       if [ "$mode" = window ]; then mark="at-window-end"; else mark="at-max-runtime"; fi
     fi
     rm -f -- "$Q/running/$b.cancel" 2>/dev/null || true
@@ -1187,18 +1419,36 @@ cmd_run() {
     else
       log "the file of $(oneline "$b") left running/ while it ran"
     fi
-    log "end $(oneline "$b") rc $JOB_RC${mark:+ $mark}"
+    log "end $(oneline "$b") rc $JOB_RC${mark:+ $mark}$(run_note)"
   done
+}
+# fit_job <job file name>...: the first of them that fits in memory now (FIT), and FIT_AVAIL, MemAvailable; when none
+# does, MEM_WAIT says what the first one waits for. A job fits when MemAvailable is at least its --mem (or
+# NQ_MEM_DEFAULT) plus the floor, NQ_MEM_KEEP.
+fit_job() {
+  local a j need
+  FIT="" FIT_AVAIL=0
+  if ! a=$(meminfo MemAvailable); then MEM_WAIT="cannot read MemAvailable in $NQ_MEMINFO"; return 1; fi
+  FIT_AVAIL=$a
+  for j; do
+    need=$(mem_need "$Q/queue/$j")
+    if [ $(( need + MEM_KEEP_B )) -le "$a" ]; then FIT=$j; return 0; fi
+  done
+  need=$(mem_need "$Q/queue/$1")
+  MEM_WAIT="$(oneline "${1%.sh}") needs $(size_h "$need") + $(size_h "$MEM_KEEP_B") floor, $(size_h "$a") available"
+  return 1
 }
 
 cmd_add() {
-  local script="" name="" prio=50 owner purpose="" needs="" maxrt="" night=0
+  local script="" name="" prio=50 owner purpose="" needs="" maxrt="" night=0 mem="" memb="" pause=yes
   owner=$(from_env OWNER)
   while [ $# -gt 0 ]; do
     case $1 in
       --name) [ $# -ge 2 ] || die "add: --name needs a value"; name=$2; shift 2 ;;
       --max-runtime) [ $# -ge 2 ] || die "add: --max-runtime needs a duration (e.g. 2h)"; maxrt=$2; shift 2 ;;
       --night-only) night=1; shift ;;
+      --mem) [ $# -ge 2 ] || die "add: --mem needs a size (e.g. 6G)"; mem=$2; shift 2 ;;
+      --no-pause) pause=no; shift ;;
       --priority) [ $# -ge 2 ] || die "add: --priority needs a value"; prio=$2; shift 2 ;;
       --owner) [ $# -ge 2 ] || die "add: --owner needs a value"; owner=$2; shift 2 ;;
       --purpose) [ $# -ge 2 ] || die "add: --purpose needs a value"; purpose=$2; shift 2 ;;
@@ -1226,6 +1476,16 @@ cmd_add() {
   if [ -n "$maxrt" ]; then
     mr=$(secs "$maxrt") && [ "$mr" -ge 1 ] || die "add: --max-runtime is a duration like 90m, 2h or 1h30m, not '$maxrt'"
   fi
+  local total
+  if [ -n "$mem" ]; then
+    memb=$(bytes "$mem") || die "add: --mem is the most memory the job uses, a size like 6G or 512M (K, M, G, T: binary units), not '$mem'"
+    if total=$(meminfo MemTotal); then
+      [ "$memb" -le "$total" ] || die "add: --mem $mem is more than this machine's memory ($(size_h "$total"))"
+      if mem_on && [ $(( memb + MEM_KEEP_B )) -gt "$total" ]; then
+        die "add: --mem $mem and the $(size_h "$MEM_KEEP_B") the queue keeps free are more than this machine's memory ($(size_h "$total")): it could never start"
+      fi
+    fi
+  fi
   if [ -s "$script" ] && ! tr -d '\000' < "$script" | cmp -s - "$script"; then die "add: $script is a binary file; queue a script that runs it"; fi
   local first shebang body_from
   first=$(head -n 1 -- "$script")
@@ -1248,6 +1508,8 @@ cmd_add() {
     if [ -n "$needs" ]; then printf '# needs: %s\n' "$needs"; fi
     if [ -n "$maxrt" ]; then printf '# max-runtime: %s\n' "$mr"; fi
     if [ "$night" = 1 ]; then printf '# night-only: yes\n'; fi
+    if [ -n "$memb" ]; then printf '# mem: %s\n' "$memb"; fi
+    printf '# pause: %s\n' "$pause"
     printf '# queued: %s from %s\n' "$(date -Is)" "$(realpath -- "$script")"
     tail -n "+$body_from" -- "$script"
   } > "$tmp"
@@ -1260,8 +1522,10 @@ cmd_add() {
   if [ -n "$NQ_POLICY" ]; then echo "this machine's policy: $NQ_POLICY"; fi
   local now
   now=$(date +%s)
+  local busy="it stops and goes back in the queue if the machine gets busy"
+  if [ "$pause" = yes ]; then busy="it is paused while the machine is busy (SIGSTOP, then SIGCONT once it is idle again), and stops and goes back in the queue when someone needs what it holds"; fi
   if idle_on && [ "$night" = 0 ] && { [ "$state" = out ] || [ $(( t - now )) -le "$NQ_MIN_LEFT_S" ]; }; then
-    echo "outside the window it starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") and the jobs ahead of it are done; it then gets $(span "$mr") (\$$DEADLINE_VAR = its start + $(span "$mr"), \$$MODE_VAR=idle), and it stops and goes back in the queue if the machine gets busy"
+    echo "outside the window it starts once the idle check has passed for $(span "$NQ_IDLE_SETTLE_S") and the jobs ahead of it are done; it then gets $(span "$mr") (\$$DEADLINE_VAR = its start + $(span "$mr"), \$$MODE_VAR=idle), and $busy"
     if ! runner_up; then echo "no runner is up: start one with 'systemctl --user start --no-block $SHOWN_UNIT.service'"; fi
   elif [ "$state" = out ]; then
     echo "it runs in the next window, from $(when "$t")${NQ_IDLE_CHECK:+ (--night-only: never when the machine is merely idle)}"
@@ -1272,12 +1536,23 @@ cmd_add() {
   else
     echo "inside the window, but no runner is up: start one with 'systemctl --user start --no-block $SHOWN_UNIT.service'"
   fi
+  if mem_on; then
+    local need avail
+    need=$(mem_need "$Q/queue/$job.sh")
+    avail=$(meminfo MemAvailable) || avail=""
+    local dflt=""
+    if [ -z "$memb" ]; then dflt=" (the default for a job without --mem)"; fi
+    echo "it starts when $(size_h "$need")$dflt and the $(size_h "$MEM_KEEP_B") floor are available${avail:+ (now: $(size_h "$avail"))}, and stops if less than the floor is"
+  fi
   if hold_on; then echo "the queue is held: $(hold_desc)"; fi
   echo "to be woken when it ends, run this in the background: $PROG wait $job"
 }
 
 # last_end <job> < runner.log: "<rc> [at-window-end|at-max-runtime|cancelled|not-started|preempted]" of that job's last end line
-last_end() { awk -v n="$1" '$2 == "end" && $3 == n && $4 == "rc" { rc = $5; why = $6 } END { if (rc != "") print rc, why }'; }
+# (what follows it in parentheses, the pause and the memory, is not a mark)
+last_end() { awk -v n="$1" '$2 == "end" && $3 == n && $4 == "rc" { rc = $5; why = ($6 ~ /^[(]/ ? "" : $6) } END { if (rc != "") print rc, why }'; }
+# end_note <job> < runner.log: what the job's last end line says in parentheses (its pause, its memory), if anything
+end_note() { awk -v n="$1" '$2 == "end" && $3 == n && $4 == "rc" { l = $0 } END { if (match(l, /[(][^()]*[)]$/)) print substr(l, RSTART + 1, RLENGTH - 2) }'; }
 rc_meaning() {
   case "$1 ${2:-}" in
     "0 "*) echo "ok" ;;
@@ -1312,9 +1587,17 @@ preempted_out() {
     END { if (NR <= from) base = c; exit !(c >= (base < limit ? limit : base + limit)) }'
 }
 report() {
-  local log p
+  local log p note
   log=$(newest "$Q/logs" "$1.*.log")
   echo "$PROG job $1 ended rc $2 ($(rc_meaning "$2" "${3:-}")); log: ${log:+$Q/logs/$log}"
+  note="; $(log_lines | end_note "$1" || true);"
+  local paused_re='; (paused [0-9hms]+);' peak_re='; peak memory ([0-9.]+ [MG]iB);'
+  if [[ $note =~ $paused_re ]]; then
+    echo "it was ${BASH_REMATCH[1]} in all while the machine was busy: its deadline and any timeout inside the job counted that time too"
+  fi
+  if [[ $note =~ $peak_re ]]; then
+    echo "it used at most ${BASH_REMATCH[1]} of memory (its scope's peak): size its --mem from that"
+  fi
   p=$(log_lines | preempts "$1" || true)
   if [ -n "$p" ]; then
     echo "preempted ${p%%$'\t'*} time(s) before this run, when the machine got busy: ${p#*$'\t'} (each stopped run has its own log in $Q/logs)"
@@ -1602,6 +1885,15 @@ cmd_status() {
     else
       echo "         no check has run yet (the runner checks only while a job waits or runs)"
     fi
+    if [ -n "$NQ_IDLE_QUICK_CHECK" ]; then
+      echo "         quick check: $NQ_IDLE_QUICK_CHECK (every $(span "$NQ_QUICK_POLL_S") while a job runs or is paused)"
+    fi
+    echo "         a busy result pauses a running job until the check has passed for $(span "$NQ_RESUME_AFTER_S"); exit 3 (someone needs what it holds) stops it and puts it back, and so does any busy result for a job added with --no-pause or queued before 2.1.0"
+  fi
+  if mem_on; then
+    local avail
+    if avail=$(meminfo MemAvailable); then avail="$(size_h "$avail") available now"; else avail="MemAvailable can't be read in $NQ_MEMINFO"; fi
+    echo "memory:  $avail; a job starts when its --mem (without one: $(size_h "$MEM_DEFAULT_B")) and the $(size_h "$MEM_KEEP_B") floor are available, the first in run order that fits; under the floor a running job is stopped and put back"
   fi
   [ -z "$NQ_POLICY" ] || echo "policy:  $NQ_POLICY"
   if [ -f "$SYSTEMD_DIR/$TIMER_UNIT.timer" ]; then
@@ -1616,19 +1908,38 @@ cmd_status() {
     echo "hold:    ignored: $Q/hold has no valid 'until' line ('$PROG release' removes it)"
   fi
   read_history
+  local any_running="" p_at p_why
   for f in "$Q"/running/*.sh; do
     [ -e "$f" ] || continue
+    any_running=1
     line=$(basename "$f" .sh)
-    echo "running: $line (owner: $(header owner "$f"); purpose: $(header purpose "$f"))$(preempt_note "$line")"
+    p_at="" p_why=""
+    read -r p_at p_why < <(start_of "$Q/running/$line.paused" 4096) || true
+    if [[ $p_at =~ ^[1-9][0-9]{0,10}$ ]]; then
+      p_why=" [paused since $(date -d "@$p_at" +%H:%M 2>/dev/null || echo "@$p_at") ($(oneline "${p_why:-?}"))]"
+    else
+      p_why=""
+    fi
+    echo "running: $line (owner: $(header owner "$f"); purpose: $(header purpose "$f"))$p_why$(preempt_note "$line")"
   done
   for f in "$Q"/running/*.left; do
     regular "$f" || continue
     echo "left:    $(basename "$f" .left): something that carries its mark still runs, and the service manager doesn't answer whether it is the job's; no job starts until it does"
   done
   # in the order they run
+  local mem first_mem="" fits="" avail="" need
+  if mem_on && [ -z "$any_running" ]; then avail=$(meminfo MemAvailable) || avail=""; fi
   while IFS= read -r -d '' f; do
     line=""
     if night_only "$Q/queue/$f"; then line=" [night-only]"; fi
+    mem=$(job_mem "$Q/queue/$f")
+    if [ -n "$mem" ]; then line="$line [mem $(size_h "$mem")]"; fi
+    if ! pausable "$Q/queue/$f"; then line="$line [no-pause]"; fi
+    if [ -n "$avail" ] && name_ok "${f%.sh}" && { [ "$state" = in ] || ! night_only "$Q/queue/$f"; }; then
+      need=$(mem_need "$Q/queue/$f")
+      if [ -z "$first_mem" ]; then first_mem="${f%.sh} needs $(size_h "$need") + $(size_h "$MEM_KEEP_B") floor, $(size_h "$avail") available"; fi
+      if [ -z "$fits" ] && [ $(( need + MEM_KEEP_B )) -le "$avail" ]; then fits=${f%.sh}; fi
+    fi
     line="(owner: $(header owner "$Q/queue/$f"); purpose: $(header purpose "$Q/queue/$f"))$line"
     if ! name_ok "${f%.sh}"; then
       printf 'skipped: %q %s [it never runs: job names use letters, digits, - and _ only; %s cancel %q removes it]\n' \
@@ -1639,6 +1950,10 @@ cmd_status() {
       echo "queued:  ${f%.sh} $line$(preempt_note "${f%.sh}")"
     fi
   done < <(run_order)
+  if [ -n "$first_mem" ] && [ -z "$fits" ]; then echo "waiting for memory: $first_mem"
+  elif [ -n "$first_mem" ] && [ "$fits" != "${first_mem%% *}" ]; then
+    echo "waiting for memory: $first_mem; $fits fits, so it goes first"
+  fi
   if [ -f "$Q/runner.log" ] && [ -s "$Q/runner.log" ]; then
     echo "--- runner.log (last 10)"
     tail -c 65536 -- "$Q/runner.log" | tail -n 10
@@ -1697,10 +2012,14 @@ write_units() {
 
 cmd_install() {
   local enable=1 start=$NQ_START stop=$NQ_STOP dir=$NQ_DIR policy=$NQ_POLICY mem=$NQ_MEMORY_MAX nice=$NQ_NICE
-  local check=$NQ_IDLE_CHECK settle=$NQ_IDLE_SETTLE_S had_check=$NQ_IDLE_CHECK
+  local check=$NQ_IDLE_CHECK settle=$NQ_IDLE_SETTLE_S had_check=$NQ_IDLE_CHECK quick=$NQ_IDLE_QUICK_CHECK
+  local keep=$NQ_MEM_KEEP dflt=$NQ_MEM_DEFAULT
   while [ $# -gt 0 ]; do
     case $1 in
       --idle-check) [ $# -ge 2 ] || die "install: --idle-check needs a command ('' removes it)"; check=$2; shift 2 ;;
+      --idle-quick-check) [ $# -ge 2 ] || die "install: --idle-quick-check needs a command ('' removes it)"; quick=$2; shift 2 ;;
+      --mem-keep) [ $# -ge 2 ] || die "install: --mem-keep needs a size (e.g. 8G; '' turns it off)"; keep=$2; shift 2 ;;
+      --mem-default) [ $# -ge 2 ] || die "install: --mem-default needs a size (e.g. 16G; '' for none)"; dflt=$2; shift 2 ;;
       --idle-settle) [ $# -ge 2 ] || die "install: --idle-settle needs a duration (e.g. 15m)"
         settle=$(secs "$2") || die "install: --idle-settle is a duration like 15m or 900, not '$2'"; shift 2 ;;
       --start) [ $# -ge 2 ] || die "install: --start needs HH:MM"; start=$2; shift 2 ;;
@@ -1715,8 +2034,11 @@ cmd_install() {
   done
   # a second queue beside the one under the old name would run its jobs at the same time as that one
   if old_install; then die "install: this machine has the queue under its old name, night-queue: run '$(realpath -- "${BASH_SOURCE[0]}") migrate' first (it keeps the settings, the jobs and the logs)"; fi
-  NQ_START=$start NQ_STOP=$stop NQ_NICE=$nice NQ_IDLE_CHECK=$check NQ_IDLE_SETTLE_S=$settle
+  NQ_START=$start NQ_STOP=$stop NQ_NICE=$nice NQ_IDLE_CHECK=$check NQ_IDLE_SETTLE_S=$settle NQ_IDLE_QUICK_CHECK=$quick
+  NQ_MEM_KEEP=$keep NQ_MEM_DEFAULT=$dflt
   check_settings
+  mem_settings
+  [ -z "$quick" ] || idle_on || die "install: a quick check (--idle-quick-check) needs an idle check (--idle-check)"
   [[ -z $mem || $mem =~ ^[0-9]+[KMGT]?$ ]] || die "install: --memory-max is a size like 40G"
   [[ $policy != *[$'\n\r']* ]] || die "install: --policy is one line"
   if idle_on; then
@@ -1725,26 +2047,36 @@ cmd_install() {
     if [ "$CHECK_RC" = 126 ] || [ "$CHECK_RC" = 127 ]; then die "install: $CHECK_REASON; fix --idle-check '$check'"; fi
     if [ "$CHECK_RC" = 0 ]; then echo "idle check: idle now (${CHECK_REASON:-no reason given})"
     else echo "idle check: busy now ($CHECK_REASON)"; fi
+    if [ -n "$quick" ]; then
+      run_check "$quick"
+      if [ "$CHECK_RC" = 126 ] || [ "$CHECK_RC" = 127 ]; then die "install: quick check: $CHECK_REASON; fix --idle-quick-check '$quick'"; fi
+      if [ "$CHECK_RC" = 0 ]; then echo "quick check: idle now (${CHECK_REASON:-no reason given})"
+      else echo "quick check: busy now ($CHECK_REASON)"; fi
+    fi
   fi
   dir=$(realpath -m -- "$dir")
   mkdir -p "$(dirname -- "$CONFIG")" "$dir" "$BIN_DIR" "$SYSTEMD_DIR"
   {
     echo "# idle-queue settings, written by 'idle-queue install' (run it again to change them; it keeps the rest,"
-    echo "# including hand edits to the ones after NQ_IDLE_SETTLE_S: times in seconds, and NQ_JOB_SCOPE auto or off)"
+    echo "# including hand edits to the ones after NQ_IDLE_SETTLE_S: times in seconds, NQ_JOB_SCOPE auto or off, and"
+    echo "# NQ_OOM_SCORE_ADJ -1000 to 1000 or empty)"
     printf 'NQ_DIR=%q\nNQ_START=%q\nNQ_STOP=%q\nNQ_POLICY=%q\nNQ_MEMORY_MAX=%q\nNQ_NICE=%q\n' \
       "$dir" "$start" "$stop" "$policy" "$mem" "$nice"
-    printf 'NQ_IDLE_CHECK=%q\nNQ_IDLE_SETTLE_S=%q\n' "$check" "$settle"
+    printf 'NQ_IDLE_CHECK=%q\nNQ_IDLE_QUICK_CHECK=%q\nNQ_MEM_KEEP=%q\nNQ_MEM_DEFAULT=%q\n' "$check" "$quick" "$keep" "$dflt"
+    printf 'NQ_IDLE_SETTLE_S=%q\n' "$settle"
     printf 'NQ_POLL_S=%q\nNQ_MIN_LEFT_S=%q\nNQ_KILL_AFTER_S=%q\n' "$NQ_POLL_S" "$NQ_MIN_LEFT_S" "$NQ_KILL_AFTER_S"
     printf 'NQ_IDLE_POLL_S=%q\nNQ_IDLE_TIMEOUT_S=%q\nNQ_MAX_RUNTIME_S=%q\n' "$NQ_IDLE_POLL_S" "$NQ_IDLE_TIMEOUT_S" \
       "$NQ_MAX_RUNTIME_S"
     printf 'NQ_PREEMPT_KILL_AFTER_S=%q\nNQ_IDLE_LOG_S=%q\nNQ_JOB_SCOPE=%q\n' "$NQ_PREEMPT_KILL_AFTER_S" "$NQ_IDLE_LOG_S" \
       "$NQ_JOB_SCOPE"
+    printf 'NQ_QUICK_POLL_S=%q\nNQ_RESUME_AFTER_S=%q\nNQ_OOM_SCORE_ADJ=%q\n' "$NQ_QUICK_POLL_S" "$NQ_RESUME_AFTER_S" \
+      "$NQ_OOM_SCORE_ADJ"
   } > "$CONFIG"
   put_command
   local esc_path=${PATH//%/%%}
   NQ_MEMORY_MAX=$mem
   write_units "$esc_path"
-  echo "settings: $CONFIG (queue $dir; window $start-$stop${policy:+; policy: $policy}${mem:+; MemoryMax $mem}${check:+; idle check: $check, settle $(span "$settle")})"
+  echo "settings: $CONFIG (queue $dir; window $start-$stop${policy:+; policy: $policy}${mem:+; MemoryMax $mem}${check:+; idle check: $check, settle $(span "$settle")}${quick:+; quick check: $quick}${keep:+; memory kept free: $keep, a job without --mem needs ${dflt:-0}})"
   echo "command:  $BIN_DIR/idle-queue"
   echo "units:    $SYSTEMD_DIR/$UNIT.service, $UNIT.timer"
   if [ "$enable" = 1 ]; then

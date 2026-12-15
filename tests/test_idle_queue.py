@@ -77,6 +77,14 @@ def alive(pid: int) -> bool:
     return text(Path(f"/proc/{pid}/stat")).rsplit(") ", 1)[1].split()[0] != "Z"
 
 
+def proc_state(pid: int) -> str:
+    """The process's state letter (T: stopped), or "gone"."""
+    try:
+        return text(Path(f"/proc/{pid}/stat")).rsplit(") ", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return "gone"
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in NEEDED),
                      "needs Linux with bash, flock, timeout and GNU date")
 class IdleQueue(unittest.TestCase):
@@ -130,7 +138,11 @@ class IdleQueue(unittest.TestCase):
         path.write_text(body)
         return path
 
-    def add(self, name: str, body: str, *extra: str) -> str:
+    def add(self, name: str, body: str, *extra: str, pause: bool = False) -> str:
+        """Queue a job. Most tests here are about stopping one, which a busy machine does only to a job that is not
+        paused instead (--no-pause, or one queued before 2.1.0), so jobs are added so unless pause=True."""
+        if not pause and "--no-pause" not in extra:
+            extra = (*extra, "--no-pause")
         r = self.nq("add", str(self.job(name, body)), "--owner", "tester", "--purpose", f"test {name}", *extra)
         return r.stdout.splitlines()[0].split()[-1]
 
@@ -282,7 +294,7 @@ class IdleQueue(unittest.TestCase):
         runner = self.start("run")
         out, _ = waiter.communicate(timeout=30)
         self.assertIn(f"{name} ended rc 137 (killed by SIGKILL before the window's end", out)
-        self.assertIn(f"end {name} rc 137\n", self.log())
+        self.assertRegex(self.log(), rf"end {name} rc 137( \(.*\))?\n")        # (a note on its memory may follow)
         runner.kill()
 
     def test_a_job_gets_no_stdin(self) -> None:
@@ -819,7 +831,7 @@ class IdleQueue(unittest.TestCase):
         out = self.hold(until).stdout
         self.assertIn(f"{first} keeps running (idle-queue cancel {first} stops it)", out)
         runner.wait(timeout=40)
-        self.assertIn(f"end {first} rc 0\n", self.log())
+        self.assertRegex(self.log(), rf"end {first} rc 0( \(.*\))?\n")
         self.assertLess(self.logged_at(f"end {first}"), until.timestamp())
         self.assertGreaterEqual(self.logged_at(f"start {second}"), until.timestamp())
 
@@ -925,8 +937,9 @@ class IdleQueue(unittest.TestCase):
     def idle_setup(self, *, open_for: int | None = None, settle: int = 1, state: str = "idle",
                    check: str | None = None, preempt_grace: int = 1, log_every: int = 0, extra: str = "",
                    **kw) -> None:
-        """Settings with a stub idle check. Its answer is the word in self.machine: idle (exit 0), hang, crash, or
-        anything else (busy, exit 1). Without open_for, the window opens in two hours, so the runner is in idle mode."""
+        """Settings with a stub idle check. Its answer is the word in self.machine: idle (exit 0), hang, crash, a
+        line that starts with "stop" (exit 3: someone needs what the job holds), or anything else (busy, exit 1).
+        Without open_for, the window opens in two hours, so the runner is in idle mode."""
         self.machine = self.tmp / "machine"
         self.set_machine(state)
         self.checks = self.tmp / "checks.log"
@@ -934,6 +947,7 @@ class IdleQueue(unittest.TestCase):
         stub.write_text("#!/bin/bash\n"
                         f'echo "$(date +%s) mark=${{IDLE_QUEUE_RUNNING_MARK:-}} own=${{IDLE_QUEUE_JOB_MARK:-}} '
                         f'job=${{IDLE_QUEUE_JOB:-}} pgid=${{IDLE_QUEUE_JOB_PGID:-}} '
+                        f'paused=${{IDLE_QUEUE_PAUSED_S:-}} memkeep=${{IDLE_QUEUE_MEM_KEEP:-}} '
                         f'cg=${{IDLE_QUEUE_JOB_CGROUP:-}}" >> {self.checks}\n'
                         f's=$(cat {self.machine})\n'
                         'case $s in\n'
@@ -941,6 +955,7 @@ class IdleQueue(unittest.TestCase):
                         '  hang) sleep 300 ;;\n'
                         '  crash) kill -HUP $$ ;;\n'
                         '  silent) exit 3 ;;\n'
+                        '  stop*) echo "$s"; exit 3 ;;\n'
                         '  *) echo "someone is $s"; exit 1 ;;\n'
                         'esac\n')
         stub.chmod(0o755)
@@ -953,10 +968,11 @@ class IdleQueue(unittest.TestCase):
             f.write(f"NQ_IDLE_CHECK={shlex.quote(check or str(stub))}\nNQ_IDLE_SETTLE_S={settle}\nNQ_IDLE_POLL_S=1\n"
                     f"NQ_IDLE_TIMEOUT_S=2\nNQ_PREEMPT_KILL_AFTER_S={preempt_grace}\nNQ_IDLE_LOG_S={log_every}\n{extra}")
 
-    def set_machine(self, state: str) -> None:
-        tmp = self.machine.with_suffix(".tmp")
+    def set_machine(self, state: str, which: Path | None = None) -> None:
+        which = which or self.machine
+        tmp = which.with_suffix(".tmp")
         tmp.write_text(state + "\n")
-        tmp.replace(self.machine)
+        tmp.replace(which)
 
     def stop(self, runner: subprocess.Popen) -> None:
         runner.send_signal(signal.SIGTERM)
@@ -2065,6 +2081,371 @@ class IdleQueue(unittest.TestCase):
         self.assertEqual(self.nq("install", "--nice", "100", "--no-enable", check=False).returncode, 2)
         self.assertEqual(self.nq("install", "--start", "1:00", "--no-enable", check=False).returncode, 2)
 
+    # -- pausing and memory (2.1.0) ----------------------------------------------------------------------------
+    def quick_setup(self, state: str = "idle", seconds: float = 0) -> None:
+        """A quick check beside the stub idle check, run every second: it answers as the stub does, from the word in
+        self.quick, and logs each call (with the job it was told of) to self.quick_log."""
+        self.quick, self.quick_log = self.tmp / "quick", self.tmp / "quick.log"
+        self.set_machine(state, self.quick)
+        stub = self.tmp / "quick-check"
+        stub.write_text("#!/bin/bash\n"
+                        f'echo "$(date +%s.%N) job=${{IDLE_QUEUE_JOB:-}}" >> {self.quick_log}\n'
+                        f's=$(cat {self.quick})\n'
+                        'case $s in\n'
+                        '  idle) echo "nobody near"; exit 0 ;;\n'
+                        '  stop*) echo "$s"; exit 3 ;;\n'
+                        '  *) echo "quick: someone is $s"; exit 1 ;;\n'
+                        'esac\n')
+        stub.chmod(0o755)
+        with self.cfg.open("a") as f:
+            f.write(f"NQ_IDLE_QUICK_CHECK={shlex.quote(str(stub))}\nNQ_QUICK_POLL_S=1\n")
+
+    def mem_setup(self, avail_gib: float, keep: str = "1G", default: str = "") -> None:
+        """The runner sees to memory, and reads MemAvailable from a file of the test's (a machine with 64 GiB)."""
+        self.meminfo = self.tmp / "meminfo"
+        self.set_mem(avail_gib)
+        with self.cfg.open("a") as f:
+            f.write(f"NQ_MEMINFO={self.meminfo}\nNQ_MEM_KEEP={keep}\nNQ_MEM_DEFAULT={default}\nNQ_QUICK_POLL_S=1\n")
+
+    def set_mem(self, avail_gib: float) -> None:
+        tmp = self.meminfo.with_suffix(".tmp")
+        tmp.write_text(f"MemTotal:       {64 * 1048576} kB\nMemFree:        1024 kB\n"
+                       f"MemAvailable:   {int(avail_gib * 1048576)} kB\n")
+        tmp.replace(self.meminfo)
+
+    def logged_last(self, needle: str, before: str) -> float:
+        """The Unix time of the last runner.log line containing `needle` before the first one containing `before`."""
+        at = None
+        for line in self.log().splitlines():
+            if before in line:
+                break
+            if needle in line:
+                at = dt.datetime.fromisoformat(line.split(" ", 1)[0]).timestamp()
+        self.assertIsNotNone(at, f"{needle!r} is not in runner.log before {before!r}:\n{self.log()[-4000:]}")
+        return at
+
+    def test_a_busy_machine_pauses_a_job_that_then_goes_on_where_it_was(self) -> None:
+        self.idle_setup(settle=1, extra="NQ_RESUME_AFTER_S=2\n")
+        count, pidf = self.tmp / "count", self.tmp / "pid"
+        # it counts in tenths of a second, and says where it got to: a run that started over would not get to 60
+        name = self.add("counter", f"echo $$ > {pidf}\nfor i in $(seq 60); do echo $i > {count}; sleep 0.1; done\n"
+                                   f'echo "done at $(cat {count})"\n', pause=True)
+        self.assertIn("\n# pause: yes\n", text(self.q / "queue" / f"{name}.sh"))
+        waiter = self.start("wait", name)
+        runner = self.start("run")
+        self.wait_until(lambda: count.exists() and int(text(count).strip() or 0) >= 5, 20, "the job never started")
+        self.set_machine("at the robot")
+        self.wait_for_log(f"paused {name}: someone is at the robot", 10)
+        pid = int(text(pidf))
+        timeout_pid = int(text(self.q / "running" / f"{name}.pid").split()[0])
+        time.sleep(0.5)
+        at = text(count)
+        looks = text(self.checks).count(f"job={name} ")
+        self.wait_until(lambda: text(self.checks).count(f"job={name} ") >= looks + 3, 15, "the runner stopped looking")
+        self.assertEqual(text(count), at, "a paused job went on")
+        self.assertEqual(proc_state(pid), "T")
+        self.assertNotIn(proc_state(timeout_pid), ("T", "gone", "Z"), "its timeout process was stopped, or ended")
+        log = self.log()
+        self.assertNotIn(f"end {name}", log)
+        self.assertNotIn(f"preempted {name}", log)
+        self.assertTrue((self.q / "running" / f"{name}.sh").exists())
+        self.assertRegex(text(self.checks), rf"job={name} pgid=\d+ paused=[1-9]")   # the check is told how long
+        self.assertRegex(self.nq("status").stdout,
+                         rf"running: {name} \(.*\) \[paused since \d\d:\d\d \(someone is at the robot\)\]")
+        self.set_machine("idle")
+        self.wait_for_log(f"resumed {name} after", 15)
+        # it went on once the check had passed for 2 s (counted from the first check that passed, in whole seconds)
+        waited = self.logged_at(f"resumed {name}") - self.logged_last("idle check: idle", f"resumed {name}")
+        self.assertGreaterEqual(waited, 1, self.log())
+        out, _ = waiter.communicate(timeout=30)
+        self.assertIn(f"{name} ended rc 0 (ok)", out)
+        self.assertIn("done at 60", out)
+        self.assertRegex(out, r"it was paused \d+s in all while the machine was busy")
+        self.assertNotIn("preempted", out)                          # a pause is not a preemption
+        self.assertRegex(self.log(), rf"end {name} rc 0 \(paused \d+s")
+        self.assertEqual(self.log().count(f"start {name}"), 1)
+        self.assertFalse((self.q / "running" / f"{name}.paused").exists())
+        self.stop(runner)
+
+    def test_what_runs_of_a_paused_job_is_stopped_again_but_never_its_timeout_process(self) -> None:
+        self.idle_setup(settle=1, extra="NQ_RESUME_AFTER_S=1\n")
+        pidf = self.tmp / "child.pid"
+        name = self.add("kids", f"sleep 300 & echo $! > {pidf}\nwait\n", pause=True)
+        runner = self.start("run")
+        self.wait_until(lambda: pidf.exists() and text(pidf).strip(), 15, "the job never started")
+        child = int(text(pidf))
+        self.set_machine("busy")
+        self.wait_for_log(f"paused {name}", 10)
+        self.wait_until(lambda: proc_state(child) == "T", 5, "its child was not stopped")
+        timeout_pid = int(text(self.q / "running" / f"{name}.pid").split()[0])
+        mark = next(e.split("=", 1)[1] for e in Path(f"/proc/{child}/environ").read_bytes().decode().split("\0")
+                    if e.startswith("IDLE_QUEUE_JOB_MARK="))
+        os.kill(child, signal.SIGCONT)                              # (as something else may do)
+        # and a process that joins the job while it is paused: it carries the job's mark
+        late = subprocess.Popen(["setsid", "sleep", "300"], env={**clean_env(), "IDLE_QUEUE_JOB_MARK": mark})
+        self.procs.append(late)
+        self.wait_until(lambda: proc_state(child) == "T" and proc_state(late.pid) == "T", 5,
+                        "what ran of the paused job was not stopped again")
+        for _ in range(3):
+            self.assertNotIn(proc_state(timeout_pid), ("T", "gone", "Z"), "its timeout process was stopped")
+            time.sleep(1)
+        self.set_machine("idle")
+        self.wait_for_log(f"resumed {name}", 15)
+        self.wait_until(lambda: proc_state(child) not in ("T", "t"), 5, "it was not resumed")
+        self.nq("cancel", name)
+        self.wait_for_log(f"end {name} rc", 15)
+        self.wait_until(lambda: not alive(late.pid), 10, "what joined the job outlived it")
+        self.stop(runner)
+
+    def test_a_check_that_exits_3_stops_a_running_or_paused_job_and_puts_it_back(self) -> None:
+        for paused_first in (False, True):
+            with self.subTest(paused_first=paused_first):
+                shutil.rmtree(self.q, ignore_errors=True)
+                d = self.tmp / f"case{int(paused_first)}"
+                d.mkdir()
+                self.idle_setup(settle=1, preempt_grace=8, kill_after=30)
+                ready, trapped = d / "ready", d / "trapped"
+                name = self.add("held", f"trap 'touch {trapped}; exit 143' TERM\ntouch {ready}\n"
+                                        "while :; do sleep 0.1; done\n", pause=True)
+                runner = self.start("run")
+                self.wait_until(ready.exists, 15, "the job never started")
+                if paused_first:
+                    self.set_machine("busy")
+                    self.wait_for_log(f"paused {name}", 10)
+                    time.sleep(1)
+                self.set_machine("stop: someone at the console")
+                t0 = time.monotonic()
+                self.wait_for_log(f"preempted {name}", 15)
+                # the check within a second or two; the job ends on its TERM, long before its KILL (8 s)
+                self.assertLess(time.monotonic() - t0, 6, "it was not continued after its TERM, so it waited for KILL")
+                self.assertTrue(trapped.exists(), "its TERM handler did not run")
+                self.assertIn("back in the queue; busy: stop: someone at the console", self.log())
+                self.assertTrue((self.q / "queue" / f"{name}.sh").exists())
+                self.stop(runner)
+
+    def test_jobs_added_with_no_pause_or_before_2_1_are_stopped_as_before(self) -> None:
+        self.idle_setup(settle=1)
+        a = self.add("nopause", "sleep 300\n", "--no-pause")
+        self.assertIn("\n# pause: no\n", text(self.q / "queue" / f"{a}.sh"))
+        b = self.add("older", "sleep 300\n", pause=True)
+        f = self.q / "queue" / f"{b}.sh"
+        f.write_text(text(f).replace("# pause: yes\n", ""))       # as a job queued before 2.1.0 is
+        self.assertIn(f"queued:  {b} (owner: tester; purpose: test older) [no-pause]", self.nq("status").stdout)
+        runner = self.start("run")
+        for name in (a, b):
+            self.wait_for_log(f"start {name}", 15)
+            self.set_machine("busy")
+            self.wait_for_log(f"preempted {name}", 10)
+            self.assertNotIn(f"paused {name}", self.log())
+            self.nq("cancel", name)                                 # (out of the queue, so the next one runs)
+            self.set_machine("idle")
+        self.stop(runner)
+
+    def test_the_quick_check_runs_every_quick_poll_while_a_job_runs_and_can_pause_or_stop_it(self) -> None:
+        self.idle_setup(settle=0, extra="NQ_IDLE_POLL_S=6\n")       # the full check every 6 s
+        self.quick_setup("busy")                                    # never asked about a start
+        ready = self.tmp / "ready"
+        name = self.add("quick", f"touch {ready}\nsleep 300\n", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        t0 = time.monotonic()
+        self.wait_for_log(f"paused {name}: quick: someone is busy", 5)
+        self.assertLess(time.monotonic() - t0, 3.5, "paused only at a full check")
+        before = text(self.quick_log).count("\n")
+        time.sleep(4)
+        self.assertGreaterEqual(text(self.quick_log).count("\n") - before, 3, "the quick check isn't run every second")
+        self.assertTrue(all(f"job={name}" in line for line in text(self.quick_log).splitlines()),
+                        "the quick check ran while no job did")
+        self.set_machine("stop: someone sat down", self.quick)
+        self.wait_for_log(f"preempted {name}", 5)
+        self.assertIn("busy: stop: someone sat down", self.log())
+        self.assertIn("quick check: busy (quick: someone is busy)", self.log())
+        self.stop(runner)
+
+    def test_the_quick_and_the_full_check_never_run_at_once(self) -> None:
+        # each holds a lock while it runs, for long enough that two at once would meet
+        lock, met = self.tmp / "check.lock", self.tmp / "overlap"
+        guard = f'mkdir {lock} 2>/dev/null || echo "$0" >> {met}\nsleep 0.3\nrmdir {lock} 2>/dev/null\n'
+        self.idle_setup(settle=0)
+        full = self.tmp / "full-check"
+        full.write_text(f"#!/bin/bash\n{guard}echo quiet\n")
+        self.quick_setup()
+        quick = self.tmp / "locked-quick"
+        quick.write_text(f"#!/bin/bash\n{guard}echo near\n")
+        for f in (full, quick):
+            f.chmod(0o755)
+        with self.cfg.open("a") as f:
+            f.write(f"NQ_IDLE_CHECK={shlex.quote(str(full))}\nNQ_IDLE_QUICK_CHECK={shlex.quote(str(quick))}\n")
+        ready = self.tmp / "ready"
+        self.add("both", f"touch {ready}\nsleep 8\n", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        time.sleep(6)
+        self.stop(runner)
+        self.assertFalse(met.exists(), f"two checks ran at once: {text(met) if met.exists() else ''}")
+
+    def test_a_job_starts_when_its_memory_and_the_floor_are_free_and_a_smaller_one_may_go_first(self) -> None:
+        self.idle_setup(settle=4)
+        self.mem_setup(4)
+        big = self.add("big", "echo big ran\n", "--priority", "10", "--mem", "8G", pause=True)
+        small = self.add("small", "echo small ran\n", "--priority", "20", "--mem", "1G", pause=True)
+        self.assertIn("\n# mem: 8589934592\n", text(self.q / "queue" / f"{big}.sh"))
+        runner = self.start("run")
+        self.wait_for_log(f"end {small} rc 0", 20)
+        self.assertNotIn(f"start {big}", self.log())
+        self.assertIn("memory available 4 GiB", self.log())         # the start line says what it found
+        self.wait_for_log(f"waiting for memory: {big} needs 8 GiB + 1 GiB floor, 4 GiB available", 10)
+        self.assertIn(f"waiting for memory: {big} needs 8 GiB + 1 GiB floor, 4 GiB available", self.nq("status").stdout)
+
+        def since() -> str:
+            return next(x for x in text(self.q / "idle").splitlines() if x.startswith("since "))
+
+        settled = since()
+        time.sleep(3)                                               # several checks, all idle, while it waits
+        self.assertEqual(since(), settled, "waiting for memory started the settle over")
+        self.set_mem(9)                                             # 8 + 1: just enough
+        t0 = time.monotonic()
+        self.wait_for_log(f"end {big} rc 0", 10)
+        self.assertLess(time.monotonic() - t0, 3.5, "it waited for a new settle (4 s)")
+        self.stop(runner)
+
+    def test_a_running_job_is_stopped_and_put_back_below_the_memory_floor(self) -> None:
+        self.idle_setup(settle=1)
+        self.mem_setup(20, keep="2G")
+        ready = self.tmp / "ready"
+        name = self.add("hog", f"touch {ready}\nsleep 300\n", "--mem", "4G", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        self.wait_until(lambda: f"job={name} " in text(self.checks), 5, "no check ran")
+        self.assertIn(f"memkeep={2 << 30} ", text(self.checks))     # the check is told the runner sees to memory
+        self.set_mem(1.5)
+        self.wait_for_log(f"preempted {name}", 10)
+        self.assertIn("busy: memory: 1.5 GiB available, under the 2 GiB floor", self.log())
+        self.assertNotIn(f"paused {name}", self.log())               # stopped, not paused: it holds the memory
+        self.assertTrue((self.q / "queue" / f"{name}.sh").exists())
+        self.stop(runner)
+
+    def test_a_jobs_memory_cap_is_its_mem_and_the_oom_killer_takes_it_first(self) -> None:
+        own = int(text(Path("/proc/self/oom_score_adj")).strip())
+        probe = ('cat /proc/self/oom_score_adj\n'
+                 'cg=$(sed -n "s/^0:://p" /proc/self/cgroup); cat "/sys/fs/cgroup$cg/memory.max" 2>/dev/null || echo none\n'
+                 'head -c 50000000 /dev/zero | tail -c 1 > /dev/null; sleep 2.5\n')
+        self.idle_setup(settle=0, extra="NQ_MEMORY_MAX=1G\n")
+        a = self.add("capped", probe, "--mem", "256M", "--priority", "10", pause=True)
+        b = self.add("plain", probe, "--priority", "20", pause=True)
+        runner = self.start("run")
+        self.wait_for_log(f"end {b} rc", 30)
+        self.stop(runner)
+        got = {n: self.job_log(n).split() for n in (a, b)}
+        self.assertEqual(int(got[a][0]), max(500, own))             # (lowering it would need a privilege)
+        if scopes_usable():
+            self.assertEqual(got[a][1], str(256 << 20))             # its --mem
+            self.assertEqual(got[b][1], str(1 << 30))               # NQ_MEMORY_MAX, as before
+            self.assertRegex(self.log(), rf"end {a} rc 0 \(peak memory \d+ MiB\)")
+            self.assertRegex(self.nq("wait", a).stdout, r"it used at most \d+ MiB of memory")
+        # empty: left as the runner has it
+        shutil.rmtree(self.q)
+        self.open_for(6)
+        with self.cfg.open("a") as f:
+            f.write("NQ_OOM_SCORE_ADJ=''\n")
+        c = self.add("left", "cat /proc/self/oom_score_adj\n")
+        self.run_window()
+        self.assertEqual(int(self.job_log(c).split()[0]), own)
+
+    def test_a_job_paused_for_much_of_its_run_is_put_back_at_its_deadline(self) -> None:
+        self.idle_setup(settle=1, kill_after=5)
+        ready, trapped = self.tmp / "ready", self.tmp / "trapped"
+        name = self.add("slowed", f"trap 'touch {trapped}; exit 143' TERM\ntouch {ready}\nwhile :; do sleep 0.1; done\n",
+                        "--max-runtime", "6s", pause=True)
+        runner = self.start("run")
+        self.wait_until(ready.exists, 20, "the job never started")
+        self.set_machine("busy")
+        self.wait_for_log(f"paused {name}", 10)
+        self.wait_for_log(f"preempted {name}", 20)                   # at its deadline, 6 s after its start
+        self.assertRegex(self.log(), rf"preempted {name} after .*; back in the queue; busy: paused \d+s of \d+s, "
+                                     r"so the deadline doesn't count against it")
+        self.assertIn(f"resumed {name} after", self.log())           # to get to its TERM handler
+        self.assertTrue(trapped.exists(), "its TERM handler did not run")
+        self.assertNotIn(f"end {name}", self.log())
+        self.assertTrue((self.q / "queue" / f"{name}.sh").exists())
+        self.stop(runner)
+
+    def test_the_log_names_the_last_busy_reason_it_left_out(self) -> None:
+        flip, chk = self.tmp / "flip", self.tmp / "flapping"
+        chk.write_text(f"#!/bin/bash\nn=$(( $(cat {flip} 2>/dev/null || echo 0) + 1 )); echo $n > {flip}\n"
+                       '[ $(( n % 2 )) = 0 ] && { echo quiet; exit 0; }\necho "someone typed $n"; exit 1\n')
+        chk.chmod(0o755)
+        self.idle_setup(settle=60, check=str(chk), log_every=3)
+        self.add("waits", "echo never\n")
+        runner = self.start("run")
+        self.wait_until(lambda: flip.exists() and int(text(flip)) >= 9, 30, "the check did not run 9 times")
+        self.stop(runner)
+        self.assertRegex(self.log(), r"change\(s\) since .* not logged, the last busy one at .*: someone typed \d+")
+
+    def test_install_writes_and_keeps_the_pause_and_memory_settings(self) -> None:
+        stub = self.tmp / "check"
+        stub.write_text("#!/bin/sh\necho all quiet\n")
+        stub.chmod(0o755)
+
+        def settings() -> str:
+            return subprocess.run(["bash", "-c", '. "$1"; echo "$NQ_IDLE_QUICK_CHECK|$NQ_MEM_KEEP|$NQ_MEM_DEFAULT|'
+                                   '$NQ_QUICK_POLL_S|$NQ_RESUME_AFTER_S|$NQ_OOM_SCORE_ADJ"', "_", str(self.cfg)],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        r = self.nq("install", "--start", "00:00", "--stop", "07:50", "--dir", str(self.q), "--idle-check", str(stub),
+                    "--idle-quick-check", f"{stub} --quick", "--mem-keep", "8G", "--mem-default", "34G", "--no-enable")
+        self.assertIn("quick check: idle now (all quiet)", r.stdout)
+        self.assertIn("memory kept free: 8G", r.stdout)
+        self.assertEqual(settings(), f"{stub} --quick|8G|34G|5|120|500")
+        with self.cfg.open("a") as f:                               # hand edits are kept; flags change theirs
+            f.write("NQ_QUICK_POLL_S=3\nNQ_RESUME_AFTER_S=60\nNQ_OOM_SCORE_ADJ=''\n")
+        self.nq("install", "--mem-keep", "", "--no-enable")
+        self.assertEqual(settings(), f"{stub} --quick||34G|3|60|")
+        status = self.nq("status").stdout
+        self.assertIn(f"quick check: {stub} --quick (every 3s while a job runs or is paused)", status)
+        self.assertNotIn("memory:", status)
+        for bad in (["--mem-keep", "8X"], ["--mem-default", "0"], ["--idle-quick-check", "/nonexistent/quick"],
+                    ["--idle-check", "", "--idle-quick-check", str(stub)]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.nq("install", *bad, "--no-enable", check=False).returncode, 2)
+        self.assertEqual(settings(), f"{stub} --quick||34G|3|60|")   # a refused install changes nothing
+        with self.cfg.open("a") as f:
+            f.write("NQ_OOM_SCORE_ADJ=2000\n")
+        self.assertEqual(self.nq("status", check=False).returncode, 2)
+
+    def test_add_takes_a_jobs_memory_and_whether_it_may_be_paused(self) -> None:
+        now = dt.datetime.now()
+        self.window(hms(now + dt.timedelta(hours=2)), hms(now + dt.timedelta(hours=3)))
+        self.meminfo = self.tmp / "meminfo"
+        self.set_mem(30)
+        with self.cfg.open("a") as f:
+            f.write(f"NQ_MEMINFO={self.meminfo}\n")
+        for size, want in (("6G", 6 << 30), ("512M", 512 << 20), ("1.5G", 3 << 29), ("1048576", 1 << 20), ("2g", 2 << 30)):
+            with self.subTest(size=size):
+                name = self.add(f"m{want}", "true\n", "--mem", size, pause=True)
+                body = text(self.q / "queue" / f"{name}.sh")
+                self.assertIn(f"\n# mem: {want}\n# pause: yes\n", body)
+        for size in ("0", "0G", "x", "6GB", "-1G", "1.2345G", "65G"):              # (the machine has 64 GiB)
+            with self.subTest(size=size):
+                r = self.nq("add", str(self.job("bad", "true\n")), "--owner", "o", "--purpose", "p", "--mem", size,
+                            check=False)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("--mem", r.stderr)
+        self.assertFalse((self.q / "queue" / "50_bad.sh").exists())
+        with self.cfg.open("a") as f:
+            f.write("NQ_MEM_KEEP=8G\nNQ_MEM_DEFAULT=16G\n")
+        r = self.nq("add", str(self.job("toobig", "true\n")), "--owner", "o", "--purpose", "p", "--mem", "60G", check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("it could never start", r.stderr)
+        out = self.nq("add", str(self.job("dflt", "true\n")), "--owner", "o", "--purpose", "p").stdout
+        self.assertIn("it starts when 16 GiB (the default for a job without --mem) and the 8 GiB floor are available "
+                      "(now: 30 GiB)", out)
+        self.assertNotIn("# mem:", text(self.q / "queue" / "50_dflt.sh"))
+        status = self.nq("status").stdout
+        self.assertIn(f"queued:  50_m{6 << 30} (owner: tester; purpose: test m{6 << 30}) [mem 6 GiB]", status)
+        self.assertIn("memory:  30 GiB available now; a job starts when its --mem (without one: 16 GiB) and the 8 GiB "
+                      "floor are available", status)
+
 
 @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in NEEDED), "needs Linux")
 class StopTargets(unittest.TestCase):
@@ -2280,6 +2661,27 @@ class StopTargets(unittest.TestCase):
         self.assertIn("LOG the service manager has the environment of 50_a", out)
         self.assertTrue(out.endswith("finished 0\nend\n"), out)
 
+    def test_a_stop_continues_what_is_paused_right_after_its_term(self) -> None:
+        for paused in (True, False):
+            with self.subTest(paused=paused):
+                other = subprocess.Popen(["sleep", "8"], start_new_session=True)
+                if paused:
+                    os.kill(other.pid, signal.SIGSTOP)
+                    for _ in range(50):
+                        if proc_state(other.pid) == "T":
+                            break
+                        time.sleep(0.05)
+                out = self.sh(f'try 50_a "" "" {other.pid} "$(proc_start {other.pid})"')
+                sent = [x for x in out.splitlines() if x.startswith("KILL")]
+                want = {f"KILL -TERM {other.pid}", f"KILL -KILL {other.pid}"}
+                if paused:
+                    want.add(f"KILL -CONT {other.pid}")
+                    self.assertLess(sent.index(f"KILL -TERM {other.pid}"), sent.index(f"KILL -CONT {other.pid}"))
+                    self.assertLess(sent.index(f"KILL -CONT {other.pid}"), sent.index(f"KILL -KILL {other.pid}"))
+                self.assertEqual(set(sent), want)
+                other.kill()
+                other.wait()
+
     def test_a_record_of_another_process_gives_no_group(self) -> None:
         other = subprocess.Popen(["sleep", "5"], start_new_session=True)
         out = self.sh(f'mkdir -p "$Q/running"; s=$(proc_start {other.pid}); for start in "$s" "$(( s + 7 ))"; do\n'
@@ -2297,7 +2699,7 @@ class StopTargets(unittest.TestCase):
 
     def test_a_job_stopped_at_its_deadline_is_recorded_so_whatever_its_own_status(self) -> None:
         for own, recorded in ((3, 124), (143, 124), (137, 137), (0, 0)):
-            out = self.sh('NQ_IDLE_POLL_S=0; idle_check() { false; }; target_ok() { true; }; stop_job() { true; }\n'
+            out = self.sh('NQ_IDLE_POLL_S=0; idle_on() { true; }; idle_check() { false; }; target_ok() { true; }; stop_job() { true; }\n'
                           f'( command sleep 1; exit {own} ) & CUR_JOB=50_a LATE="" PREEMPTED=""\n'
                           'watch_job $! "$(date +%s)"; echo "rc=$JOB_RC late=$LATE preempted=$PREEMPTED"')
             self.assertIn(f"rc={recorded} late=1 preempted=\n", out, own)
