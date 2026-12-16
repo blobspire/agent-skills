@@ -384,11 +384,11 @@ class Helpers(Case):
 
 
 class RelayTest(Case):
-    def relay(self, limit: int = 4, most: int = 50):
+    def relay(self, limit: int = 4, most: int = 50, model: str = "m1"):
         offload.STATE = self.tmp / "state"
         os.environ["OFFLOAD_BACKOFF_S"] = "0.02"
         self.addCleanup(os.environ.pop, "OFFLOAD_BACKOFF_S", None)
-        r = offload.Relay(offload.Api(self.cfg), "m1", limit, most)
+        r = offload.Relay(offload.Api(self.cfg), model, limit, most)
         self.addCleanup(r.stop)
         return r
 
@@ -444,6 +444,17 @@ class RelayTest(Case):
             t.join()
         self.assertEqual(len(self.api.seen), 8)
         self.assertEqual(self.api.peak, 2)
+
+    def test_each_model_has_its_own_limit(self) -> None:
+        a, b = self.relay(limit=2), self.relay(limit=2, model="m2")
+        self.api.hold = 0.3
+        threads = [threading.Thread(target=self.post, args=(r, m)) for r, m in ((a, "m1"), (b, "m2")) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.api.seen), 6)
+        self.assertEqual(self.api.peak, 4)
 
 
 class Sandbox(Case):

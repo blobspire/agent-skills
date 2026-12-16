@@ -285,9 +285,10 @@ class Api:
 
 
 @contextlib.contextmanager
-def slot(limit: int, give_up: threading.Event):
-    """Hold one of this machine's `limit` request slots, shared by every offload process of this user."""
-    folder = STATE / "slots"
+def slot(model: str, limit: int, give_up: threading.Event):
+    """Hold one of this machine's `limit` request slots for `model`, shared by every offload process of this user (an
+    API's limit on requests at once is usually per user and model)."""
+    folder = STATE / "slots" / urllib.parse.quote(model, safe="")
     folder.mkdir(parents=True, exist_ok=True)
     while True:
         for i in range(limit):
@@ -386,7 +387,7 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
                 over = False
         if over:
             return self.refuse(400, srv.last_error)
-        with slot(srv.limit, srv.stopping):
+        with slot(srv.model, srv.limit, srv.stopping):
             self.forward(body)
 
     def forward(self, body: bytes) -> None:
@@ -1325,14 +1326,24 @@ REVIEW = """Review a change before it ships. Assume it has bugs: whoever wrote i
 could not see. The diff is in {diff}. The repository is checked out with the change applied.
 
 {rules}
-How to work:
+How to work. Use the time you have: don't stop at your first findings, or because the change looks fine.
 1. Read the diff, then the code around it: callers, callees, the tests, and any document or docstring that says what
    the code should do.
-2. For each risk the change touches (wrong results, edge cases, races, error paths, data loss, security, broken
-   callers), form a hypothesis, then prove it by running the code. Write small scripts and run them. Reading forms a
-   hypothesis; running confirms one.
-3. Report only defects this change introduces or exposes. No style, naming, or "consider adding" remarks. A short list
-   of real bugs is worth more than a long one; an empty list is a fine answer if you looked hard and found nothing.
+2. Write a checklist to $TMPDIR/checklist.md: every function, branch, default, message and documented claim that the
+   diff adds or changes, and for each one the ways it could fail. Think of: inputs at the edges; an error, a kill or a
+   disconnect between any two steps that change something; state left over from an earlier run; two of them at once;
+   the other callers, threads, processes or workers; a resource that stays held; events in another order; a check that
+   answers "fine" when it couldn't tell; a later step that still assumes what was true before this change; tests that
+   would pass with the bug in.
+3. Go through it one by one. For each item, write and run something that would show the failure, and note what you
+   saw. Reading the code forms a hypothesis; only running it ticks an item off. Run only the checks that bear on the
+   change, one at a time, never the project's whole test suite: other work shares this machine's memory.
+4. Then read the whole diff again from the start, add what you missed, and go on until a full pass adds nothing new.
+5. Report only defects this change introduces or exposes. A missing safeguard is a defect when a realistic sequence of
+   events leads from it to harm: say what that sequence is, and show it. Behaviour that the code, its documents or its
+   backlog record as a deliberate choice or a known limit is not a finding, unless you show a harm they don't account
+   for. No style, naming, or "consider adding" remarks. An empty list is a fine answer if you looked hard and found
+   nothing.
 {focus}
 Write your report to {report} as JSON, in exactly the form below. Write it as soon as you have a first finding, and
 rewrite it whenever you learn more: if time runs out, what is in that file is your report.
@@ -1343,7 +1354,9 @@ rewrite it whenever you learn more: if time runs out, what is in that file is yo
   "observed": "what it printed or did", "expected": "what it should do, and what says so"}}],
  "checked": ["what you exercised and found correct"],
  "not_checked": ["what you could not exercise, and why"]}}
-- "blocking" means wrong results, data loss, a security hole, or a crash on a path people use.
+- "blocking" means wrong results, data loss, a security hole, harm to people or equipment, or a crash on a path people
+  use. "major" is a real failure on a less common path; "minor" is wrong output or a leak that does no lasting harm.
+  Rate by what happens, not by how sure you are.
 - "proven" means you ran the repro and saw the failure. Every repro is run again exactly as written, by `bash -c`, from
   the root of a new copy of the repository. So no `cd` to it and no placeholders, and none of the files you created
   exist there: put everything the repro needs inside it (a heredoc is fine).

@@ -55,10 +55,23 @@ didn't write it, and have them prove bugs by running the code. Reading code form
 
 ## Cost
 Reviews are expensive. One strong reviewer at high effort has used about 280k tokens, and one review ran 8 rounds
-with 29 reviewers over 11 hours, plateauing from round 2 to round 6. Keep to any budget the user's instructions set. If the
-`offload` skill is set up and allows this repo, its reviewers run on another model's API: add them for breadth, and keep
-a strong reviewer for the surface where a missed bug costs most. Choose the reviewers, their model and effort, and
-the number of rounds by where the next real bug most likely is.
+with 29 reviewers over 11 hours, plateauing from round 2 to round 6. Keep to any budget the user's instructions set.
+Choose the reviewers, their model and effort, and the number of rounds by where the next real bug most likely is.
+
+### Rounds on another model's API
+If the `offload` skill is set up and its config allows this repo, its reviewers run on another model's API: use them
+for every round but the last, in place of your own reviewers.
+- **One command per round:** `offload review` with a `--focus` for each risk surface, `--base`/`--head` set to the
+  range under review (from round 2, the fix diff), and the reviewer's brief from above as `--brief`. It runs a reviewer
+  for each model its config lists and each `--focus`, side by side, and merges their findings. It may take hours: run it
+  in the background, through the machine's job queue if it is shared.
+- **Their findings are leads, like anyone's:** it reruns each repro on a clean copy, and you still reproduce each one
+  before acting. Expect overstated severities, and deliberate, documented behaviour reported as a bug.
+- **The last round is a strong reviewer's,** your own, on the whole change, before you call it clean. These reviewers
+  found about half of the serious bugs that a strong one found, and they missed the most dangerous ones. If that round
+  finds something blocking, fix it, review the fix diff on the API again, and end with a strong reviewer once more.
+- **Where a missed bug harms people, equipment or data**, also give that surface a strong reviewer in the first round.
+- **If the repo isn't allowed, don't send it** and don't edit the list: run every round with your own reviewers.
 
 ## Report
 The user often reads this after the fact. Include:
