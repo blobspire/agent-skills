@@ -384,11 +384,11 @@ class Helpers(Case):
 
 
 class RelayTest(Case):
-    def relay(self, limit: int = 4, most: int = 50):
+    def relay(self, limit: int = 4, most: int = 50, model: str = "m1"):
         offload.STATE = self.tmp / "state"
         os.environ["OFFLOAD_BACKOFF_S"] = "0.02"
         self.addCleanup(os.environ.pop, "OFFLOAD_BACKOFF_S", None)
-        r = offload.Relay(offload.Api(self.cfg), "m1", limit, most)
+        r = offload.Relay(offload.Api(self.cfg), model, limit, most)
         self.addCleanup(r.stop)
         return r
 
@@ -444,6 +444,17 @@ class RelayTest(Case):
             t.join()
         self.assertEqual(len(self.api.seen), 8)
         self.assertEqual(self.api.peak, 2)
+
+    def test_each_model_has_its_own_limit(self) -> None:
+        a, b = self.relay(limit=2), self.relay(limit=2, model="m2")
+        self.api.hold = 0.3
+        threads = [threading.Thread(target=self.post, args=(r, m)) for r, m in ((a, "m1"), (b, "m2")) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.api.seen), 6)
+        self.assertEqual(self.api.peak, 4)
 
 
 class Sandbox(Case):
@@ -1224,6 +1235,88 @@ class Review(Case):
         _, r, _ = self.job("review", ["call(); call()\n" + report()])
         self.assertEqual(r["usage"]["requests"], 2)
         self.assertEqual(r["usage"]["output_tokens"], 6)
+
+
+class Panel(Case):
+    """A review by several reviewers: one for each model and each --focus."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg["mode_models"] = {"review": ["m1", "m2"]}
+        self.write("calc.py", "def double(x):\n    return x\n")
+
+    def test_every_model_reviews_at_the_same_time(self) -> None:
+        self.api.hold = 2.0
+        (self.tmp / "extra").write_text("more to read")
+        mine = f"call(); open({str(self.tmp / 'extra')!r}).read(); name = cfg['model'].split('/')[1]\n" \
+               "found = [{'title': name + t, 'file': 'calc.py', 'line': 2, 'severity': s, 'confidence': 'proven'," \
+               " 'repro': 'echo ' + name} for t, s in ((' small', 'minor'), (' big', 'blocking'))]\n" \
+               "pathlib.Path(report).write_text(json.dumps({'findings': found, 'checked': [name + ' a'], " \
+               "'not_checked': [name + ' b']}))"
+        code, r, text = self.job("review", [mine], "--setup", "true", "--allow-read", str(self.tmp / "extra"))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.api.peak, 2)
+        self.assertEqual([(f["title"], f["model"], f["rerun"]["output"]) for f in r["findings"]],
+                         [("m1 big", "m1", "m1"), ("m2 big", "m2", "m2"), ("m1 small", "m1", "m1"), ("m2 small", "m2", "m2")])
+        self.assertEqual((r["checked"], r["not_checked"], r["files"]), (["m1 a", "m2 a"], ["m1 b", "m2 b"], 1))
+        self.assertEqual([(v["model"], v["findings"], v["usage"]["requests"]) for v in r["reviewers"]],
+                         [("m1", 2, 1), ("m2", 2, 1)])
+        self.assertTrue(all((Path(v["job"]) / "result.json").exists() for v in r["reviewers"]))
+        self.assertNotIn("error", r)
+
+    def test_one_model_if_asked(self) -> None:
+        code, r, text = self.job("review", [report()], "--model", "m2")
+        self.assertEqual((code, r["model"], "reviewers" in r), (0, "m2", False), text)
+        code, _, text = self.job("review", [report()], "--model", "m3")
+        self.assertEqual(code, 2)
+        self.assertIn("'m3' is not in", text)
+
+    def test_each_focus_gets_its_own_reviewers(self) -> None:
+        step = "look = re.findall('^Look hardest at: (.*)', prompt, re.M)\n" \
+               "pathlib.Path(report).write_text(json.dumps({'findings': [], 'checked': look}))"
+        code, r, text = self.job("review", [step], "--focus", "locks", "--focus=--odd one")
+        self.assertEqual((code, sorted(r["checked"])), (0, ["--odd one"] * 2 + ["locks"] * 2), text)
+        self.assertEqual([(v["model"], v["focus"]) for v in r["reviewers"]],
+                         [("m1", "locks"), ("m2", "locks"), ("m1", "--odd one"), ("m2", "--odd one")])
+        code, r, text = self.job("review", [step], "--focus", "locks", "--model", "m1")
+        self.assertEqual((code, r["checked"], "reviewers" in r), (0, ["locks"], False), text)
+
+    def test_a_reviewer_that_fails_costs_only_its_own_findings(self) -> None:
+        code, r, text = self.job("review", ["assert cfg['model'] == 'api/m1'\n" + report({"title": "kept"})])
+        self.assertEqual((code, [f["title"] for f in r["findings"]]), (3, ["kept"]), text)
+        self.assertRegex(r["error"], "^1 of 2 reviewers didn't finish: m2: the agent failed")
+        self.assertEqual(["error" in v for v in r["reviewers"]], [False, True])
+        # What is wrong for all of them is said once.
+        code, r, text = self.job("review", [report()], "--base", "no-such")
+        self.assertEqual(code, 2, text)
+        self.assertNotIn("reviewers didn't", r["error"])
+        self.assertEqual(r["error"].count("no-such"), 1)
+
+    def test_stopping_it_stops_all_of_them(self) -> None:
+        (self.tmp / "config.json").write_text(json.dumps(self.cfg))
+        step = "q = subprocess.Popen(['sleep', '60'], start_new_session=True)\n" \
+               "time.sleep(1.5); pathlib.Path('ready').write_text(str(q.pid)); time.sleep(60)"
+        p = subprocess.Popen([sys.executable, str(SCRIPT), "review", "--repo", str(self.repo), "--brief",
+                              "STEPS=" + json.dumps([step])], env=self.env, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        self.addCleanup(p.kill)
+        jobs, end = self.tmp / "state" / "jobs", time.monotonic() + 60
+        while len(ready := [f for f in jobs.glob("*/repo/ready") if f.read_text()]) < 2:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.1)
+        pids = [int(f.read_text()) for f in ready]
+        p.terminate()
+        self.assertEqual(p.wait(30), 128 + signal.SIGTERM)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        self.assertEqual([f.name for d in jobs.iterdir() for f in d.iterdir() if f.name in ("repo", "home", "tmp")], [])
+
+    def test_only_a_review_can_have_several(self) -> None:
+        self.cfg["mode_models"] = {"ask": ["m1", "m2"]}
+        code, _, text = self.run_it("ask", "why?")
+        self.assertEqual(code, 2)
+        self.assertIn("only a review", text)
 
 
 class Implement(Case):

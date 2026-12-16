@@ -9,13 +9,14 @@ One command gives a job to an agent on another model. You keep the judgment: wha
 result is right.
 
 ```
-scripts/offload review    --repo DIR [--base main] [--focus "..."] [--brief FILE]
+scripts/offload review    --repo DIR [--base main] [--focus "..."]... [--brief FILE]
 scripts/offload implement --repo DIR --brief FILE [--check "CMD"]
 scripts/offload ask "QUESTION" [--repo DIR] [--input log.txt]
 ```
 
-`scripts/offload` is in this skill's folder. Jobs take minutes, so start each one in the background (in Claude Code,
-Bash with `run_in_background`) and go on with other work. Every job prints one JSON object. Nothing is written to your
+`scripts/offload` is in this skill's folder. Jobs take minutes, and a thorough review can take hours (it may use 4 by
+default), so start each one in the background (in Claude Code, Bash with `run_in_background`) and go on with other
+work. Every job prints one JSON object. Nothing is written to your
 repo. `--input -` reads stdin.
 
 If it says the repo isn't one it allows, stop there. The list in its config is the owner's decision about which code
@@ -34,8 +35,18 @@ may go to that API: do the work another way, and don't edit the list.
 ## Review
 
 `--base` defaults to the repo's main branch. Without `--head` it reviews the working tree, uncommitted and new files
-included. Run several at once for more coverage: one per risk surface with a different `--focus`, or the same one with
-a different `--model`.
+included.
+
+One command can run several reviewers side by side: one for each model that `mode_models.review` lists in the config,
+and for each `--focus` you give, so two models and three `--focus` make six. `--model` picks a single model instead.
+The findings come back merged, each saying which `model` (and `focus`) found it, with a `reviewers` list that has each
+reviewer's count, time, usage and any error. A reviewer that fails costs only its own findings. Several reviewers find
+more than one: give each `--focus` a risk surface of its own (the code that moves things, the error and kill paths,
+the reports and records), not the same request in other words.
+
+Each reviewer runs code, the project's tests among them, and offload doesn't limit their memory. On a machine that other
+people or jobs share, start the command through that machine's job queue or with a memory limit, and say in the brief
+which checks are safe to run there.
 
 Put in the brief what a reviewer can't guess: what was built, how to run it, and failures that were there before. Don't
 put in your own suspicions or conclusions: an independent read is what you are paying for.
@@ -49,10 +60,16 @@ again on a clean copy of the change. Read `rerun`, not the agent's account of it
 
 `not_checked` is what the reviewer couldn't exercise. Cover it yourself or say it wasn't covered.
 
-Use it as an extra reviewer, not the only one. Two open models were replayed on five pull requests whose bugs were
-already known, at 10 to 35 minutes a review. Together they found some of the serious ones and one real bug that nobody
-had found, but they missed most of the bugs that had blocked those pull requests, and one model returned no findings on
-two of them. So an empty list doesn't show that a change is safe to ship.
+Judge each finding yourself. `severity` is often overstated, and a reviewer sometimes reports as a bug behaviour that
+the code or its documents describe as a deliberate choice: check that before you fix it.
+
+Use these reviewers for the repeated rounds, and keep a strong reviewer for the last one. Two open models, at their
+highest thinking settings, were replayed on five pull requests with 33 serious bugs that a stronger model's reviews had
+found. One pass of the better model found 15 of them, and 5 with only short instructions; the other model found 2.
+Three passes with a `--focus` each found 9 of 19 where one pass found 6, and all the passes together found 19, but
+never the two most dangerous bugs on one of them. Almost every finding was real, and they found real bugs that the
+stronger model had missed. A review took 20 to 100 minutes. So an empty list doesn't show that a change is safe to
+ship.
 
 ## Implement
 
@@ -140,9 +157,10 @@ Ask the owner first: which API, which models, and which repos may be sent there.
   "routes": ["direct", "ssh:campus-host"],
   "default_model": "big-coder",
   "models": {
-    "big-coder": {"context": 1000000, "output": 16384},
-    "other-coder": {"context": 131072, "output": 16384}
+    "big-coder": {"context": 1000000, "output": 65536},
+    "other-coder": {"context": 131072, "output": 32768}
   },
+  "mode_models": {"review": ["big-coder", "other-coder"]},
   "repos": ["my-lab/*", "me/one-project"],
   "concurrency": 4
 }
@@ -153,10 +171,14 @@ Ask the owner first: which API, which models, and which repos may be sent there.
 - `routes`: tried in order. `direct`; `ssh:HOST` opens a tunnel through a machine that can reach the API;
   `unix:SOCKET` uses a socket that already forwards to it.
 - `models`: the API's ids, with the context and output limits it really has. The agent compacts its history before it
-  reaches `context`.
-- `mode_models` (optional): a different default per mode, such as `{"review": "other-coder"}`.
+  reaches `context`. Where the API offers a model at several thinking levels, reviews do much better at the highest.
+  `output` is the most one reply may use, and with most APIs a model's thinking counts in it, so give a thinking model
+  room: a reply cut off mid-thought is wasted.
+- `mode_models` (optional): a different default per mode, such as `{"ask": "other-coder"}`. `review` may list several
+  models: each review then has a reviewer on each.
 - `repos`: patterns for a remote's `OWNER/NAME`, or for a path. Leave it out only if every repo may be sent.
-- `concurrency`: requests at a time, over all jobs on this machine. Stay under the API's per-user limit.
+- `concurrency`: requests at a time to each model, over all jobs on this machine. Stay under the API's per-user
+  limit.
 - `read_paths` (optional): more folders every agent may read, such as a toolchain in an unusual place.
 
 Then run `offload setup`. It downloads OpenCode (about 120 MB, a pinned version with its checksum verified) and runs
